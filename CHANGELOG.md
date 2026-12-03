@@ -1,12 +1,57 @@
 # Changelog
 
-## Unreleased
+## 0.18.0
+
+Fork release rebased onto upstream `main` (upstream 0.13.3 plus its unreleased changes). The fork's own changes are unchanged.
+
+* **The worker no longer promotes itself to a foreground service** while it waits for or runs an export, following upstream's removal below: there is no ongoing notification, and a long export continues across worker runs instead.
+
+From upstream:
 
 * **Background sync reads Health Connect on phones without Samsung Health** (#20): when the app never calls `setProvider`, the background worker always used Samsung Health. On Pixel, OnePlus, Xiaomi and other phones without it, every periodic run stopped with "Samsung Health not available" and data synced only while the app was open. The worker now picks the store the same way as the SDK: the stored provider, else Samsung Health if available, else Health Connect.
 * **No foreground service**: background sync no longer promotes itself to a `health` foreground service. Android 12+ refused that start for work launched in the background, so it ran only when the app was already on screen. The SDK manifest drops `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_HEALTH`, `HIGH_SAMPLING_RATE_SENSORS`, `POST_NOTIFICATIONS` and the `health` service type, so apps no longer need Play Console's foreground service declaration for the SDK. Expedited follow-up sync is requested only on Android 12+, where it runs as an expedited job. `setSyncNotification` is a deprecated no-op and `NotificationConfig` is removed. **Migration:** apps that post their own notifications and relied on the SDK's manifest for `POST_NOTIFICATIONS` must now declare `<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />` in their own manifest (and still request it at runtime on Android 13+).
 * **Health Connect women's health** (#17): menstruation flow, menstruation period, intermenstrual bleeding, cervical mucus, ovulation test, sexual activity, and basal body temperature sync as `records`. Category fields keep the Health Connect number in `value` and the name in `metadata`. `unit` is null when there is no physical unit. Basal body temperature is `°C` and stays separate from `BODY_TEMPERATURE`. Samsung Health has no matching types.
 * **Nutrition meals**: Health Connect `NutritionRecord` and Samsung `NutritionType` are uploaded as a `FOOD` parent plus one child record per filled nutrient (`DIETARY_ENERGY`, `DIETARY_PROTEIN`, …) with `parentId` pointing at the meal. A nutrient with no meal name and no meal type is sent on its own. Samsung does not have caffeine or most vitamins, so those rows are absent. Water stays `HYDRATION`.
 
+## 0.17.1
+
+* **`getSyncStatus().syncState`**: `"running"` while a sync runs, `"scheduled"` while WorkManager holds the one-off sync job (the one that runs the initial export, including a delayed retry), `"idle"` when it is done or missing, and `"unknown"` when WorkManager doesn't answer within `WORK_INFO_TIMEOUT_MS` (250 ms). The periodic job isn't counted. `isSyncing` is unchanged. The iOS SDK reports the same field (`"running"` or `"idle"`).
+
+## 0.17.0
+
+* **Per-type pause / resume / resync** (Health Connect): `pauseTypes`, `resumeTypes`, `getPausedTypes` and `suspend resyncTypes` take the app's type ids. A paused type is skipped by every sync, including the initial export and a run already in flight, and keeps its change token. Resume continues from that token, or resyncs when the type has none or was paused for 30+ days. A resync re-reads the type newest-first over `syncDaysBack` while the other types stay incremental; an interrupted resync resumes as a resync of just those types. Alias ids that share a Health Connect record pause that record only when all of them are paused (`requestAuthorization` now stores the ids as requested to tell). `getSyncStatus()` adds `pausedTypes` and `resyncingTypes`. The paused list is per user and cleared by `signOut()` only; `resetAnchors()` drops pending resyncs.
+* **Worker retry after a failed run**: a background run that stops short for a reason other than a rate limit (upload failure, change-token mint failure) re-enqueues itself after `INCOMPLETE_RUN_RETRY_MS` (2 min) instead of immediately.
+
+## 0.16.0
+
+* **Breaking: `configure(endpoints)` replaces `configure(host, customSyncUrl)`**: the host app passes the exact sync, logs and (optional) token-refresh and disconnect URLs; `{user_id}` (and `{provider}` in `disconnect`) are the only substitutions and the SDK adds no path of its own. Without `tokenRefresh` the SDK does not refresh tokens (API-key sign-in); without `disconnect` sign-out skips the server call. `configure` throws `IllegalArgumentException` when an endpoint is not an absolute http(s) URL. The endpoints are persisted for the background worker, which skips syncing until the app has called `configure` once after upgrading.
+
+## 0.15.3
+
+* **`getSyncStatus().isSyncing` sees the background worker's sync**: it reported the flag of the SDK's own `SyncManager` instance, while the worker runs the sync on a separate instance, so a sync running in the worker (the initial export since 0.15.2) read as not syncing. It now reports the process-wide sync lock.
+
+## 0.15.2
+
+* **Initial export runs in the background worker again**: `startBackgroundSync()` enqueues the expedited WorkManager worker instead of running the first sync in the app process (upstream 0.13.0 change). The export runs as a foreground service with the sync notification, survives the app being closed, and `startBackgroundSync()` returns immediately instead of after the whole export.
+* **Unfinished export resumes in the worker**: `onForeground()` enqueues the worker instead of syncing in the app process, and only when no sync is running.
+* **Worker waits instead of skipping**: when an unfinished export is already running in the app process (e.g. the host app's `syncNow()`), the worker promotes itself to a foreground service and waits for it, keeping the process alive, then continues what is left. Finished exports still skip as before.
+
+## 0.15.1
+
+* **`syncNow()` restored**: upstream removed it; the fork keeps it because the React Native wrapper and the host app use it to sync and refresh data when the app opens. It runs an incremental sync and returns immediately when a sync is already running.
+
+## 0.15.0
+
+Fork release on top of upstream 0.13.1 (fork history up to 0.14.0 squashed and rebased).
+
+* **Sync performance**: adaptive foreground page size per type (`READ_TARGET_EXPANDED_ITEMS` divided by the observed samples-per-parent ratio, capped at Health Connect's 5000 page limit); paging stops on parent record count (`ProviderReadResult.recordCount`) instead of the expanded sample count; rounds are uploaded in sub-batches of at most `CHUNK_SIZE` (8000) items; gzip request compression (`Content-Encoding: gzip`, also on the 401 retry); buffered JSON writer; per-round timing logs. The full-export start log is fire-and-forget.
+* **Deletion propagation**: Health Connect `DeletionChange` entries are sent as a `deleted` array of `{id, type}` tombstones. The server deletes the record with that `id` and any records whose `parentId` equals it.
+* **Change token captured before the full export**, so the first incremental sync replays records written or deleted while the export ran.
+* **Server sync generation**: `sync_generation` from `/sync` responses is tracked per user; a change resets anchors and restarts as a full export.
+* **Workout sample types**: `elevationGained` and `stepsCadence` readers, in addition to upstream's power / speed / total calories / cycling cadence.
+* **Skin temperature** (`skinTemperature`, `SkinTemperatureRecord`): one record per night, the mean delta from the device baseline in °C.
+* **Linked workout metrics disabled**: `attachLinkedWorkoutMetrics` no longer runs extra Health Connect reads per workout; the samples sync as their own record types.
+* **Packaging**: the POM declares a real version (from `publishVersion`) for JitPack; `gradlew` is executable again.
 ## 0.13.3
 
 * **Release builds with AGP 9 no longer crash on start**: apps built with Android Gradle Plugin 9.0 (R8 9.0) and `isMinifyEnabled = true` crashed before the first frame with `Unable to get provider androidx.startup.InitializationProvider ... Failed to create an instance of class androidx.work.impl.WorkDatabase`. WorkManager 2.9.0 pulled Room 2.5.0, whose bundled rule `-keep class * extends androidx.room.RoomDatabase` has no member spec, and R8 9.0 removes the no-arg constructor of `WorkDatabase_Impl` that Room calls by reflection. R8 8.x (AGP 8.9.1 checked) kept it, so AGP 8 apps were not affected. WorkManager is now 2.12.0 (Room 2.7.0, which keeps the constructor), and `consumer-rules.pro` keeps `RoomDatabase` subclasses' no-arg constructors and `androidx.room.Room` for apps whose dependency graph resolves an older Room. Apps that added these keep rules themselves can drop them after upgrading.

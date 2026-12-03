@@ -16,17 +16,23 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.Buffer
+import okio.GzipSink
+import okio.buffer
 import java.io.File
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -45,6 +51,12 @@ data class TypeSyncProgress(
     var pendingChangeToken: String? = null
 )
 
+/**
+ * One sync run's resumable progress.
+ *
+ * [fullExport] is the initial export: every type is read newest-first. Otherwise only the
+ * types in [resyncTypes] are (a per-type resync); the rest follow their change tokens.
+ */
 @Serializable
 data class SyncState(
     val userKey: String,
@@ -53,7 +65,8 @@ data class SyncState(
     var typeProgress: MutableMap<String, TypeSyncProgress> = mutableMapOf(),
     var totalSentCount: Int = 0,
     var completedTypes: MutableSet<String> = mutableSetOf(),
-    var currentTypeIndex: Int = 0
+    var currentTypeIndex: Int = 0,
+    var resyncTypes: MutableSet<String> = mutableSetOf(),
 ) {
     val hasProgress: Boolean
         get() = totalSentCount > 0 || completedTypes.isNotEmpty()
@@ -104,6 +117,9 @@ class SyncManager(
 
         private const val CATCHUP_TOKEN_PREFIX = "catchup:"
 
+        // Health Connect's ReadRecordsRequest.pageSize is capped at 5000.
+        const val MAX_PAGE_SIZE = 5000
+
         /** One sync per process. Workers construct their own [SyncManager]. */
         internal val processSyncLock = AtomicBoolean(false)
 
@@ -112,6 +128,20 @@ class SyncManager(
          * write its cursors back on top of the reset.
          */
         internal val syncEpoch = AtomicInteger(0)
+
+        /**
+         * Per [HealthDataProvider.storageKey], bumped when that type is paused or a resync is
+         * requested for it. A run that started earlier drops the type and must not write its
+         * cursor back. Kept apart from [syncEpoch] so the rest of the run keeps its progress.
+         */
+        private val typeEpochs = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
+        /**
+         * Guards every read-modify-write of [StorageKeys.KEY_RESYNC_TYPES] together with the
+         * epoch check/bump that decides it: the app thread adds requests while a sync thread
+         * clears finished ones.
+         */
+        private val resyncLock = Any()
 
         /**
          * Set when a run stops because Health Connect rejected a read.
@@ -135,9 +165,41 @@ class SyncManager(
             .withZone(java.time.ZoneOffset.UTC)
 
     private val isSyncing = AtomicBoolean(false)
+
+    /**
+     * False when the last [syncNow] stopped before every type finished (upload failure,
+     * rate limit, token mint failure). The worker then retries after a delay instead of
+     * re-enqueueing itself immediately.
+     */
+    @Volatile
+    var lastRunCompleted: Boolean = true
+        private set
+
+    /** Test seam: replaces the HTTP upload of one sync batch. */
+    internal var uploadOverride: (suspend (endpoint: String, data: UnifiedHealthData) -> SendResult)? = null
     private var runEpoch = 0
+    private var runTypeEpochs: Map<String, Int> = emptyMap()
 
     private fun writesAllowed(): Boolean = runEpoch == syncEpoch.get()
+
+    private fun epochKey(type: String): String = healthProvider.storageKey(type) ?: type
+
+    private fun snapshotTypeEpochs() {
+        runTypeEpochs = HashMap(typeEpochs)
+    }
+
+    /** False once [type] was paused or rescheduled for resync after this run started. */
+    private fun typeEpochCurrent(type: String): Boolean {
+        val key = epochKey(type)
+        return (typeEpochs[key] ?: 0) == (runTypeEpochs[key] ?: 0)
+    }
+
+    private fun typeWritesAllowed(type: String): Boolean = writesAllowed() && typeEpochCurrent(type)
+
+    /** Makes a running sync drop [typeIds] (wrapper or tracked ids) and keep its hands off their cursors. */
+    fun invalidateTypes(typeIds: Collection<String>) {
+        for (key in typeIds.mapTo(HashSet()) { epochKey(it) }) typeEpochs.merge(key, 1, Int::plus)
+    }
     private val tokenRefreshLock = ReentrantLock()
     private var isRefreshingToken = false
 
@@ -210,8 +272,8 @@ class SyncManager(
 
     // MARK: - Background Sync
 
-    suspend fun startBackgroundSync(host: String, customSyncUrl: String?): Boolean {
-        schedulePeriodicSync(host, customSyncUrl, replace = false)
+    suspend fun startBackgroundSync(): Boolean {
+        schedulePeriodicSync(replace = false)
         return true
     }
 
@@ -219,7 +281,7 @@ class SyncManager(
      * @param replace `true` when the interval changed. Default `KEEP` so
      * `configure` / app restart does not reset the 15-minute timer (#20).
      */
-    private fun schedulePeriodicSync(host: String, customSyncUrl: String?, replace: Boolean = false) {
+    private fun schedulePeriodicSync(replace: Boolean = false) {
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
             .build()
@@ -228,10 +290,6 @@ class SyncManager(
             syncIntervalMinutes, TimeUnit.MINUTES
         )
             .setConstraints(constraints)
-            .setInputData(workDataOf(
-                HealthSyncWorker.KEY_HOST to host,
-                HealthSyncWorker.KEY_CUSTOM_SYNC_URL to customSyncUrl
-            ))
             .build()
 
         WorkManager.getInstance(context).enqueueUniquePeriodicWork(
@@ -242,25 +300,21 @@ class SyncManager(
         logger("Scheduled periodic sync every $syncIntervalMinutes minute(s)")
     }
 
-    fun reschedulePeriodicSync(host: String, customSyncUrl: String?) {
-        schedulePeriodicSync(host, customSyncUrl, replace = true)
+    fun reschedulePeriodicSync() {
+        schedulePeriodicSync(replace = true)
     }
 
-    fun scheduleExpeditedSync(
-        host: String,
-        customSyncUrl: String?,
-        initialDelayMs: Long = 0L,
-    ) {
+    /**
+     * @param keepExisting keep an expedited sync that is already enqueued or running
+     *   instead of replacing (cancelling) it.
+     */
+    fun scheduleExpeditedSync(initialDelayMs: Long = 0L, keepExisting: Boolean = false) {
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
             .build()
 
         val builder = OneTimeWorkRequestBuilder<HealthSyncWorker>()
             .setConstraints(constraints)
-            .setInputData(workDataOf(
-                HealthSyncWorker.KEY_HOST to host,
-                HealthSyncWorker.KEY_CUSTOM_SYNC_URL to customSyncUrl
-            ))
         if (initialDelayMs > 0L) {
             builder.setInitialDelay(initialDelayMs, TimeUnit.MILLISECONDS)
         } else if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
@@ -272,10 +326,12 @@ class SyncManager(
         val expeditedWork = builder.build()
 
         WorkManager.getInstance(context).enqueueUniqueWork(
-            SyncDefaults.WORK_NAME_EXPEDITED, ExistingWorkPolicy.REPLACE, expeditedWork
+            SyncDefaults.WORK_NAME_EXPEDITED,
+            if (keepExisting) ExistingWorkPolicy.KEEP else ExistingWorkPolicy.REPLACE,
+            expeditedWork
         )
         if (initialDelayMs > 0L) {
-            logger("Scheduled sync in ${initialDelayMs / 1000}s (Health Connect rate limit)")
+            logger("Scheduled sync in ${initialDelayMs / 1000}s")
         } else {
             logger("Scheduled expedited sync")
         }
@@ -291,8 +347,6 @@ class SyncManager(
     // MARK: - Sync Now
 
     suspend fun syncNow(
-        host: String,
-        customSyncUrl: String?,
         fullExport: Boolean,
         background: Boolean = false,
     ) {
@@ -300,7 +354,11 @@ class SyncManager(
             logger("Sync already in progress")
             return
         }
+        lastRunCompleted = true
         runEpoch = syncEpoch.get()
+        // Before the paused list is read: a pause landing in between then drops the type
+        // from this run instead of letting it sync to the end.
+        snapshotTypeEpochs()
         isSyncing.set(true)
         quotaBackoffPending.set(false)
 
@@ -311,44 +369,90 @@ class SyncManager(
                 return
             }
 
-            val endpoint = buildSyncEndpoint(host, customSyncUrl, userId)
+            val endpoints = secureStorage.getEndpoints()
+            if (endpoints == null) {
+                logger("No endpoints for sync - call configure")
+                return
+            }
+            val endpoint = SyncEndpoints.sync(endpoints, userId)
 
-            val trackedTypes = healthProvider.getTrackedTypes().toList()
-            if (trackedTypes.isEmpty()) {
+            val allTrackedTypes = healthProvider.getTrackedTypes().toList()
+            if (allTrackedTypes.isEmpty()) {
                 logger("No tracked types configured")
+                return
+            }
+            val pausedTypes = pausedTrackedTypes(allTrackedTypes)
+            val trackedTypes = allTrackedTypes.filter { it !in pausedTypes }
+            if (pausedTypes.isNotEmpty()) {
+                logger("Sync: skipping paused type(s): ${pausedTypes.joinToString()}")
+            }
+            if (trackedTypes.isEmpty()) {
+                // Nothing to read. An unfinished initial export counts as done without the
+                // paused types (they resync on resume); otherwise the worker would keep
+                // re-enqueueing itself for an export that can never progress.
+                logger("Sync: every tracked type is paused")
+                stateMutex.withLock {
+                    if (!hasCompletedInitialSync()) markFullExportDone()
+                    clearSyncSessionInternal()
+                }
                 return
             }
 
             val existingState = stateMutex.withLock { loadSyncStateFromDisk() }
             val isResuming = existingState != null && existingState.hasProgress
+            var pendingResync = pendingResyncTrackedTypes(trackedTypes)
+            // A resync of a type whose read permission was revoked can never finish (no
+            // token, no data); drop it instead of retrying it forever.
+            val unreadable = pendingResync.filter { !healthProvider.hasReadPermission(it) }
+            if (unreadable.isNotEmpty()) {
+                logger("Sync: dropping resync of ${unreadable.joinToString()} (read permission not granted)")
+                unreadable.forEach { completePendingResync(it, "resync dropped") }
+                pendingResync = pendingResync - unreadable.toSet()
+            }
 
             val floor = syncStartTimestamp()
             val floorLabel = if (floor != null) "since ${java.time.Instant.ofEpochMilli(floor)}" else "full history"
 
             val effectiveFullExport: Boolean
+            val fullExportTypes: Set<String>
             if (isResuming) {
                 effectiveFullExport = existingState!!.fullExport
                 logger("Sync: resuming (${existingState.totalSentCount} sent, ${existingState.completedTypes.size}/${trackedTypes.size} types done, $floorLabel)")
-                stateMutex.withLock { inMemoryState = existingState }
+                fullExportTypes = stateMutex.withLock {
+                    inMemoryState = existingState
+                    startPendingResyncs(existingState, pendingResync)
+                    PerTypeSync.fullExportScope(existingState, trackedTypes)
+                }
             } else {
                 effectiveFullExport = fullExport || !hasCompletedInitialSync()
                 val mode = if (effectiveFullExport) "full export" else "incremental"
                 logger("Sync: starting ($mode, ${trackedTypes.size} types, ${healthProvider.providerName}, $floorLabel)")
-                stateMutex.withLock {
-                    inMemoryState = SyncState(
+                fullExportTypes = stateMutex.withLock {
+                    val state = SyncState(
                         userKey = userKey(), fullExport = effectiveFullExport,
                         createdAt = System.currentTimeMillis()
                     )
+                    inMemoryState = state
+                    startPendingResyncs(state, pendingResync)
                     persistStateToDisk()
+                    PerTypeSync.fullExportScope(state, trackedTypes)
                 }
+            }
+            if (!effectiveFullExport && fullExportTypes.isNotEmpty()) {
+                logger("Sync: resyncing ${fullExportTypes.joinToString()} (full history of these types)")
             }
 
             val syncStartTime = System.currentTimeMillis()
-            val logsEndpoint = buildLogsEndpoint(host, userId)
+            val logsEndpoint = SyncEndpoints.logs(endpoints, userId)
 
+            val result = coroutineScope {
             if (effectiveFullExport) {
                 fullSyncStartTime = syncStartTime
                 currentLogsEndpoint = logsEndpoint
+                // Fire-and-forget: the round loop does not wait for telemetry (the request
+                // can take up to the client's read timeout) and the backend does not need
+                // the start event before the first batch.
+                launch {
                 try {
                     // Already-sent totals only. Paging the whole store here
                     // burns the Health Connect request quota before any payload
@@ -363,11 +467,49 @@ class SyncManager(
                 } catch (e: Exception) {
                     logger("Sync start log failed: ${e.message}")
                 }
+                }
             }
 
-            val result = processTypesRoundRobin(
-                trackedTypes, effectiveFullExport, endpoint, background,
+            var roundRobin = processTypesRoundRobin(
+                trackedTypes, fullExportTypes, endpoint, background,
             )
+
+            // Server-side data reset detected mid-run: cursors are already cleared
+            // (applyServerSyncGeneration ran resetAnchors), so re-drive once as a
+            // full export. A second reset within the same call is left for the next
+            // scheduled sync rather than looping here.
+            if (roundRobin.generationReset) {
+                // resetAnchors bumped the epoch; this restart is a new run, not a stale one.
+                runEpoch = syncEpoch.get()
+                snapshotTypeEpochs()
+                // Re-read the paused list (after the snapshot): a type paused during the run
+                // must not be re-exported. The app's "delete and pause" pauses first, and the
+                // server delete is what bumps the generation.
+                val restartAll = healthProvider.getTrackedTypes().toList()
+                val restartPaused = pausedTrackedTypes(restartAll)
+                val restartTypes = restartAll.filter { it !in restartPaused }
+                if (restartTypes.isEmpty()) {
+                    logger("Sync: server data reset; every tracked type is paused, nothing to re-export")
+                    stateMutex.withLock {
+                        markFullExportDone()
+                        clearSyncSessionInternal()
+                    }
+                    roundRobin = RoundRobinResult(true, 0, emptyList())
+                } else {
+                    logger("Sync: restarting as full export (server data reset)")
+                    stateMutex.withLock {
+                        inMemoryState = SyncState(
+                            userKey = userKey(), fullExport = true,
+                            createdAt = System.currentTimeMillis()
+                        )
+                        persistStateToDisk()
+                    }
+                    fullSyncStartTime = System.currentTimeMillis()
+                    roundRobin = processTypesRoundRobin(restartTypes, restartTypes.toSet(), endpoint, background)
+                }
+            }
+            roundRobin
+            }
 
             if (effectiveFullExport && !result.completed) {
                 val durationMs = (System.currentTimeMillis() - syncStartTime).toInt()
@@ -378,6 +520,7 @@ class SyncManager(
                 }
             }
 
+            lastRunCompleted = result.completed
             fullSyncStartTime = null
             currentLogsEndpoint = null
         } finally {
@@ -389,12 +532,23 @@ class SyncManager(
     // MARK: - Round-Robin Sync Orchestration (combined payloads)
 
     private data class TypeResult(val type: String, val success: Boolean, val recordCount: Int)
-    private data class RoundRobinResult(val completed: Boolean, val totalRecords: Int, val typeResults: List<TypeResult>)
+    private data class RoundRobinResult(
+        val completed: Boolean,
+        val totalRecords: Int,
+        val typeResults: List<TypeResult>,
+        // Set when the server's sync generation changed mid-run: local cursors were
+        // reset and the caller must restart the sync as a full export.
+        val generationReset: Boolean = false
+    )
 
     private data class FetchResult(
         val type: String,
         val data: UnifiedHealthData = UnifiedHealthData(),
         val count: Int = 0,
+        // Parent records returned by this page (before expansion) and the page limit it was
+        // read with; a full page drives the observed-expansion estimate for the next one.
+        val recordCount: Int = 0,
+        val pageLimit: Int = 0,
         val nextCursor: Long? = null,
         val anchorTimestamp: Long? = null,
         val nextChangeToken: String? = null,
@@ -402,12 +556,32 @@ class SyncManager(
         val quotaExceeded: Boolean = false,
     )
 
+    // One round's fetched pages plus how long the read took (wall clock).
+    private data class RoundFetch(val results: List<FetchResult>, val fetchMs: Long)
+
+    // Initial guess for how many child records one parent expands into on convert. Used
+    // only for a type's FIRST foreground page; after that the page limit is sized from the
+    // observed expansion (see the round loop), because a HeartRateRecord may hold ~1 or ~40
+    // samples depending on the device.
+    private fun seedExpansion(type: String): Double = when (type) {
+        "sleep" -> SyncDefaults.SLEEP_STAGES_PER_SESSION_ESTIMATE.toDouble()
+        "heartRate", "speed", "cyclingSpeed", "runningSpeed", "power", "cyclingPower", "runningPower",
+        "stepsCadence", "cyclingPedalingCadence", "cyclingCadence" ->
+            SyncDefaults.HEART_RATE_SAMPLES_PER_RECORD_ESTIMATE.toDouble()
+        else -> 1.0
+    }
+
+    /**
+     * @param fullExportTypes types read newest-first over their whole history: every type
+     *   in the initial export, only the resyncing ones otherwise. The rest read incrementally.
+     */
     private suspend fun processTypesRoundRobin(
         types: List<String>,
-        fullExport: Boolean,
+        fullExportTypes: Set<String>,
         endpoint: String,
         background: Boolean,
     ): RoundRobinResult {
+        fun isFullExport(type: String) = type in fullExportTypes
         val olderThanCursors = mutableMapOf<String, Long?>()
         val anchorCursors = mutableMapOf<String, Long?>()
         val changeTokens = mutableMapOf<String, String?>()
@@ -427,12 +601,36 @@ class SyncManager(
             }
         }
 
-        if (!fullExport) {
+        if (fullExportTypes.isNotEmpty() && healthProvider.supportsChangeTracking()) {
+            // Capture each type's change token BEFORE its first export page, so the first
+            // incremental sync replays everything written or deleted while the (possibly
+            // multi-hour) export ran. A token minted at type completion would skip those.
+            // A failed capture is retried by Phase 4 when the type completes.
+            var captured = false
+            for (type in types) {
+                if (!isFullExport(type)) continue
+                if (completedTypes.contains(type) || changeTokens[type] != null) continue
+                if (!healthProvider.canTrackChanges(type)) continue
+                val token = healthProvider.mintChangeToken(type) ?: continue
+                changeTokens[type] = token
+                captured = true
+                stateMutex.withLock {
+                    inMemoryState?.let { state ->
+                        state.typeProgress.getOrPut(type) { TypeSyncProgress(type) }.pendingChangeToken = token
+                    }
+                }
+            }
+            if (captured) stateMutex.withLock { persistStateToDisk() }
+        }
+
+        if (types.any { !isFullExport(it) }) {
             val anchors = loadAnchors()
             val storedTokens = loadChangeTokens()
             val floor = syncStartTimestamp()
             for (type in types) {
-                if (completedTypes.contains(type)) continue
+                // A resyncing type must not pick up its old token: completing the resync
+                // would store it instead of the one minted before the re-read.
+                if (isFullExport(type) || completedTypes.contains(type)) continue
                 if (!changeTokens.containsKey(type)) {
                     storedTokens[type]?.let { changeTokens[type] = it }
                 }
@@ -448,13 +646,68 @@ class SyncManager(
             }
         }
 
-        var loggedPageSize = -1
+        // Observed samples-per-parent per type, learned from each full page and used to size
+        // the next foreground page. In-memory for this sync; reseeds on resume.
+        val observedExpansion = mutableMapOf<String, Double>()
+
+        // Page limit (in PARENT records) for each type. Background pages stay small and split
+        // evenly; foreground pages target READ_TARGET_EXPANDED_ITEMS expanded items per type,
+        // capped at the Health Connect page limit. Computed eagerly so a prefetch never reads
+        // observedExpansion while the loop updates it.
+        fun pageLimits(types: List<String>, smallPages: Boolean): Map<String, Int> {
+            if (smallPages) {
+                val perType = maxOf(1, SyncDefaults.BACKGROUND_CHUNK_SIZE / types.size)
+                return types.associateWith { perType }
+            }
+            return types.associateWith { type ->
+                val expansion = observedExpansion[type] ?: seedExpansion(type)
+                (SyncDefaults.READ_TARGET_EXPANDED_ITEMS / expansion).toInt().coerceIn(1, MAX_PAGE_SIZE)
+            }
+        }
+
+        suspend fun timedFetch(fetchTypes: List<String>, limits: Map<String, Int>): RoundFetch {
+            val started = System.nanoTime()
+            val results = fetchTypesForRound(
+                fetchTypes, fullExportTypes, olderThanCursors, anchorCursors, changeTokens, limits,
+            )
+            return RoundFetch(results, (System.nanoTime() - started) / 1_000_000)
+        }
+
+        // Types still part of this run. A type paused, or rescheduled for resync, while the
+        // run is in flight leaves it: its cursors are dropped (its stored token stays as it
+        // was) and anything already read for it is not committed.
+        val activeTypes = types.toMutableList()
+        suspend fun dropInvalidatedTypes() {
+            val stale = activeTypes.filter { !typeEpochCurrent(it) }
+            if (stale.isEmpty()) return
+            activeTypes.removeAll(stale)
+            for (type in stale) {
+                completedTypes.remove(type)
+                olderThanCursors.remove(type)
+                anchorCursors.remove(type)
+                changeTokens.remove(type)
+            }
+            logger("Sync: dropping ${stale.joinToString()} from this run (paused or resync requested)")
+            stateMutex.withLock {
+                inMemoryState?.let { state ->
+                    for (type in stale) {
+                        state.typeProgress.remove(type)
+                        state.completedTypes.remove(type)
+                        state.resyncTypes.remove(type)
+                    }
+                }
+                persistStateToDisk()
+            }
+        }
+
+        var loggedSmallPages: Boolean? = null
         return coroutineScope syncRound@{
         // Next page is read while the current one uploads. A failed upload
         // cancels it; cursors are persisted only after a 2xx.
-        var prefetched: Deferred<List<FetchResult>>? = null
+        var prefetched: Deferred<RoundFetch>? = null
         while (true) {
-            val incompleteTypes = types.filter { !completedTypes.contains(it) }
+            dropInvalidatedTypes()
+            val incompleteTypes = activeTypes.filter { !completedTypes.contains(it) }
             if (incompleteTypes.isEmpty()) break
 
             // The worker always asks for a background run. While the app is open,
@@ -462,19 +715,29 @@ class SyncManager(
             // 100-record page split across every type burns the limit on a handful
             // of samples.
             val smallPages = background && !isAppInForeground()
-            val chunkSize = if (smallPages) SyncDefaults.BACKGROUND_CHUNK_SIZE else SyncDefaults.CHUNK_SIZE
-            if (chunkSize != loggedPageSize) {
-                loggedPageSize = chunkSize
-                logger("Sync page size: $chunkSize${if (smallPages) " (app in background)" else ""}")
+            if (smallPages != loggedSmallPages) {
+                loggedSmallPages = smallPages
+                logger(
+                    if (smallPages) "Sync page size: ${SyncDefaults.BACKGROUND_CHUNK_SIZE} (app in background)"
+                    else "Sync page size: adaptive, ~${SyncDefaults.READ_TARGET_EXPANDED_ITEMS} items per type"
+                )
             }
-            val perTypeLimit = maxOf(1, chunkSize / incompleteTypes.size)
 
             // Phase 1: Fetch one chunk from each type (no network yet).
             // Health Connect reads are cross-process; do not wait on them one by one.
-            val roundResults = prefetched?.await() ?: fetchTypesForRound(
-                incompleteTypes, fullExport, olderThanCursors, anchorCursors, changeTokens, perTypeLimit,
-            )
+            val round = prefetched?.await() ?: timedFetch(incompleteTypes, pageLimits(incompleteTypes, smallPages))
             prefetched = null
+            // A prefetched page may include a type dropped since it was requested.
+            val roundResults = round.results.filter { it.type in activeTypes && typeEpochCurrent(it.type) }
+
+            // Learn the real expansion from a FULL page: a provider writes a series
+            // consistently, so the next page can jump straight to the right size. The tail
+            // page is partial and its ratio would skew the estimate.
+            for (result in roundResults) {
+                if (result.pageLimit > 0 && result.recordCount >= result.pageLimit) {
+                    observedExpansion[result.type] = result.count.toDouble() / result.recordCount
+                }
+            }
 
             for (result in roundResults) {
                 if (result.quotaExceeded) {
@@ -483,7 +746,7 @@ class SyncManager(
                 if (result.isDone) {
                     completedTypes.add(result.type)
                 } else {
-                    if (fullExport) olderThanCursors[result.type] = result.nextCursor
+                    if (isFullExport(result.type)) olderThanCursors[result.type] = result.nextCursor
                     else {
                         result.nextCursor?.let { anchorCursors[result.type] = it }
                         result.nextChangeToken?.let { changeTokens[result.type] = it }
@@ -495,34 +758,53 @@ class SyncManager(
 
             // Read the following page during the upload. Cursors above are already
             // the next page; they are written to disk only after a 2xx.
-            val stillIncomplete = types.filter { !completedTypes.contains(it) }
+            val stillIncomplete = activeTypes.filter { !completedTypes.contains(it) }
             if (!hitQuota && stillIncomplete.isNotEmpty()) {
-                val nextLimit = maxOf(1, chunkSize / stillIncomplete.size)
-                prefetched = async {
-                    fetchTypesForRound(
-                        stillIncomplete, fullExport, olderThanCursors, anchorCursors, changeTokens, nextLimit,
-                    )
-                }
+                val nextLimits = pageLimits(stillIncomplete, smallPages)
+                prefetched = async { timedFetch(stillIncomplete, nextLimits) }
             }
 
             // Phase 2: Merge all fetched data into one combined payload
             val mergedData = UnifiedHealthData(
                 records = roundResults.flatMap { it.data.records },
                 workouts = roundResults.flatMap { it.data.workouts },
-                sleep = roundResults.flatMap { it.data.sleep }
+                sleep = roundResults.flatMap { it.data.sleep },
+                deleted = roundResults.flatMap { it.data.deleted }
             )
 
+            var uploadMs = 0L
             if (!mergedData.isEmpty) {
-                logPayloadSummary(mergedData)
-                val uploadStarted = System.currentTimeMillis()
-                val sendResult = sendHealthData(endpoint, mergedData)
-                val uploadMs = System.currentTimeMillis() - uploadStarted
+                // A dense type's read page (heart rate) can expand well past CHUNK_SIZE, so
+                // the round is split into bounded sub-batches. Progress is committed only
+                // after every batch succeeds; a mid-round failure re-sends the whole round on
+                // resume, which the server absorbs by upserting on record id.
+                val batches = chunkUnifiedData(mergedData, SyncDefaults.CHUNK_SIZE)
+                var failed: SendResult? = null
+                var failedBatch = 0
+                for ((i, batch) in batches.withIndex()) {
+                    logPayloadSummary(batch)
+                    val uploadStarted = System.currentTimeMillis()
+                    val sendResult = sendHealthData(endpoint, batch)
+                    uploadMs += System.currentTimeMillis() - uploadStarted
+                    if (!sendResult.success) {
+                        failed = sendResult
+                        failedBatch = i + 1
+                        break
+                    }
+                    logger("Round sent batch ${i + 1}/${batches.size}: ${batch.totalCount} items (${sendResult.payloadSizeKb} KB) -> ${sendResult.statusCode}")
 
-                if (!sendResult.success) {
+                    if (applyServerSyncGeneration(sendResult.syncGeneration)) {
+                        prefetched?.cancel()
+                        prefetched = null
+                        return@syncRound RoundRobinResult(false, 0, emptyList(), generationReset = true)
+                    }
+                }
+
+                if (failed != null) {
                     prefetched?.cancel()
                     prefetched = null
-                    val reason = sendResult.statusCode?.let { "HTTP $it" } ?: "network error"
-                    logger("Combined round failed ($reason)")
+                    val reason = failed.statusCode?.let { "HTTP $it" } ?: "network error"
+                    logger("Combined round failed on batch $failedBatch/${batches.size} ($reason)")
                     val (totalSent, typeResults) = stateMutex.withLock {
                         persistStateToDisk()
                         val state = inMemoryState
@@ -535,7 +817,7 @@ class SyncManager(
                     return@syncRound RoundRobinResult(false, totalSent, typeResults)
                 }
 
-                logger("Round sent: ${mergedData.totalCount} items (${sendResult.payloadSizeKb} KB) in ${uploadMs}ms -> ${sendResult.statusCode}")
+                logger("Round sent: ${mergedData.totalCount} items in ${batches.size} batch(es), ${uploadMs}ms")
             }
 
             // Phase 3: Update progress for all types in this round.
@@ -543,19 +825,21 @@ class SyncManager(
             // Phase 4 mints a token. A failed mint leaves the type incomplete
             // so the next incremental run cannot start from nil and re-crawl history.
             val newlyCompletedTypes = mutableListOf<Pair<String, Int>>()
-            val deferCompleteForToken = fullExport && healthProvider.supportsChangeTracking()
+            fun deferCompleteForToken(type: String) = isFullExport(type) && healthProvider.supportsChangeTracking()
+            val persistStart = System.nanoTime()
             stateMutex.withLock {
                 for (result in roundResults) {
-                    val persistComplete = result.isDone && !deferCompleteForToken
+                    if (!typeEpochCurrent(result.type)) continue
+                    val persistComplete = result.isDone && !deferCompleteForToken(result.type)
                     updateInMemoryProgress(
                         result.type, result.count, isComplete = persistComplete,
                         anchorTimestamp = result.anchorTimestamp,
                         changeToken = result.nextChangeToken,
                     )
-                    if (fullExport && !result.isDone && !result.quotaExceeded) {
+                    if (isFullExport(result.type) && !result.isDone && !result.quotaExceeded) {
                         inMemoryState?.typeProgress?.get(result.type)?.pendingOlderThan = result.nextCursor
                     }
-                    if (!fullExport && !result.isDone) {
+                    if (!isFullExport(result.type) && !result.isDone) {
                         result.nextChangeToken?.let {
                             inMemoryState?.typeProgress?.get(result.type)?.pendingChangeToken = it
                         }
@@ -566,6 +850,11 @@ class SyncManager(
                 }
                 persistStateToDisk()
             }
+            val persistMs = (System.nanoTime() - persistStart) / 1_000_000
+
+            // Per-round timing: read (Health Connect IPC + convert; from round 2 on it ran
+            // during the previous round's upload) vs upload vs persist.
+            logger("Round timing: read ${round.fetchMs}ms, upload ${uploadMs}ms, persist ${persistMs}ms (${mergedData.totalCount} items)")
 
             if (hitQuota) {
                 prefetched?.cancel()
@@ -585,61 +874,78 @@ class SyncManager(
 
             // Phase 4: mint HC change tokens after a successful upload.
             // A failed mint pauses the sync instead of pretending the type is done.
-            if (deferCompleteForToken) {
-                val doneThisRound = roundResults.filter { it.isDone }
-                for (done in doneThisRound) {
-                    if (!healthProvider.canTrackChanges(done.type)) {
-                        logger("  ${done.type}: no change stream, marking complete")
-                        stateMutex.withLock {
-                            updateInMemoryProgress(
-                                done.type, sentInChunk = 0, isComplete = true,
-                                anchorTimestamp = null, changeToken = null,
-                            )
-                            persistStateToDisk()
-                            newlyCompletedTypes.add(
-                                done.type to (inMemoryState?.typeProgress?.get(done.type)?.sentCount ?: 0)
-                            )
-                        }
-                        continue
-                    }
-                    val minted = healthProvider.mintChangeToken(done.type)
-                    if (minted == null) {
-                        prefetched?.cancel()
-                        prefetched = null
-                        logger("  ${done.type}: change token mint failed — leaving type incomplete, pausing sync")
-                        completedTypes.remove(done.type)
-                        stateMutex.withLock {
-                            inMemoryState?.completedTypes?.remove(done.type)
-                            inMemoryState?.typeProgress?.get(done.type)?.isComplete = false
-                            persistStateToDisk()
-                        }
-                        val (totalSent, typeResults) = stateMutex.withLock {
-                            val state = inMemoryState
-                            val sent = state?.totalSentCount ?: 0
-                            val results = types.map { type ->
-                                TypeResult(type, state?.completedTypes?.contains(type) == true, state?.typeProgress?.get(type)?.sentCount ?: 0)
-                            }
-                            Pair(sent, results)
-                        }
-                        return@syncRound RoundRobinResult(false, totalSent, typeResults)
-                    }
-                    logger("  ${done.type}: captured change token after full export")
+            val doneThisRound = roundResults.filter { it.isDone && deferCompleteForToken(it.type) }
+            for (done in doneThisRound) {
+                if (!typeEpochCurrent(done.type)) continue
+                if (!healthProvider.canTrackChanges(done.type)) {
+                    logger("  ${done.type}: no change stream, marking complete")
                     stateMutex.withLock {
                         updateInMemoryProgress(
                             done.type, sentInChunk = 0, isComplete = true,
-                            anchorTimestamp = null, changeToken = minted,
+                            anchorTimestamp = null, changeToken = null,
+                        )
+                        persistStateToDisk()
+                        newlyCompletedTypes.add(
+                            done.type to (inMemoryState?.typeProgress?.get(done.type)?.sentCount ?: 0)
+                        )
+                    }
+                    continue
+                }
+                val minted = changeTokens[done.type] ?: healthProvider.mintChangeToken(done.type)
+                val perTypeResync = stateMutex.withLock {
+                    inMemoryState?.let { !it.fullExport && done.type in it.resyncTypes } == true
+                }
+                if (minted == null && perTypeResync && !quotaBackoffPending.get()) {
+                    // Not a rate limit: most likely the read permission was revoked. Retrying
+                    // cannot succeed, and leaving the resync open would re-run it forever
+                    // while every other type waits. The stored token (if any) stays.
+                    logger("  ${done.type}: change token mint failed — finishing resync without a new token")
+                    stateMutex.withLock {
+                        updateInMemoryProgress(
+                            done.type, sentInChunk = 0, isComplete = true,
+                            anchorTimestamp = null, changeToken = null,
                         )
                         persistStateToDisk()
                         newlyCompletedTypes.add(done.type to (inMemoryState?.typeProgress?.get(done.type)?.sentCount ?: 0))
                     }
+                    continue
+                }
+                if (minted == null) {
+                    prefetched?.cancel()
+                    prefetched = null
+                    logger("  ${done.type}: change token mint failed — leaving type incomplete, pausing sync")
+                    completedTypes.remove(done.type)
+                    stateMutex.withLock {
+                        inMemoryState?.completedTypes?.remove(done.type)
+                        inMemoryState?.typeProgress?.get(done.type)?.isComplete = false
+                        persistStateToDisk()
+                    }
+                    val (totalSent, typeResults) = stateMutex.withLock {
+                        val state = inMemoryState
+                        val sent = state?.totalSentCount ?: 0
+                        val results = types.map { type ->
+                            TypeResult(type, state?.completedTypes?.contains(type) == true, state?.typeProgress?.get(type)?.sentCount ?: 0)
+                        }
+                        Pair(sent, results)
+                    }
+                    return@syncRound RoundRobinResult(false, totalSent, typeResults)
+                }
+                logger("  ${done.type}: captured change token after full export")
+                stateMutex.withLock {
+                    updateInMemoryProgress(
+                        done.type, sentInChunk = 0, isComplete = true,
+                        anchorTimestamp = null, changeToken = minted,
+                    )
+                    persistStateToDisk()
+                    newlyCompletedTypes.add(done.type to (inMemoryState?.typeProgress?.get(done.type)?.sentCount ?: 0))
                 }
             }
 
             val startTime = fullSyncStartTime
             val logEndpoint = currentLogsEndpoint
-            if (fullExport && startTime != null && logEndpoint != null && newlyCompletedTypes.isNotEmpty()) {
+            if (startTime != null && logEndpoint != null && newlyCompletedTypes.isNotEmpty()) {
                 for ((type, count) in newlyCompletedTypes) {
-                    if (count > 0) {
+                    if (count > 0 && isFullExport(type)) {
                         val durationMs = (System.currentTimeMillis() - startTime).toInt()
                         logger("Sending sync end log: ${payloadTypeName(type)} ($count records, ${durationMs}ms)")
                         launch {
@@ -660,7 +966,10 @@ class SyncManager(
             val results = types.map { type ->
                 TypeResult(type, state?.completedTypes?.contains(type) == true, state?.typeProgress?.get(type)?.sentCount ?: 0)
             }
-            if (state?.fullExport == true) markFullExportDone()
+            if (state?.fullExport == true) {
+                markFullExportDone()
+                resyncTypesExportMissed()
+            }
             if (state != null) {
                 logger("Sync: complete ($sent items, ${state.completedTypes.size} types)")
                 if (state.fullExport && sent == 0) {
@@ -685,16 +994,16 @@ class SyncManager(
 
     private suspend fun fetchTypesForRound(
         types: List<String>,
-        fullExport: Boolean,
+        fullExportTypes: Set<String>,
         olderThanCursors: Map<String, Long?>,
         anchorCursors: Map<String, Long?>,
         changeTokens: Map<String, String?>,
-        perTypeLimit: Int,
+        limits: Map<String, Int>,
     ): List<FetchResult> {
-        suspend fun fetch(type: String): FetchResult = if (fullExport) {
-            fetchOneChunkNewestFirst(type, olderThanCursors[type], perTypeLimit)
+        suspend fun fetch(type: String): FetchResult = if (type in fullExportTypes) {
+            fetchOneChunkNewestFirst(type, olderThanCursors[type], limits.getValue(type))
         } else {
-            fetchOneChunkIncremental(type, anchorCursors[type], changeTokens[type], perTypeLimit)
+            fetchOneChunkIncremental(type, anchorCursors[type], changeTokens[type], limits.getValue(type))
         }
 
         if (!healthProvider.supportsParallelReads() || types.size <= 1) {
@@ -740,7 +1049,7 @@ class SyncManager(
         }
 
         val reachedFloor = floor != null && result.minTimestamp != null && result.minTimestamp <= floor
-        val isLastChunk = result.exhaustive || result.data.totalCount < limit || reachedFloor
+        val isLastChunk = result.exhaustive || pageCount(result) < limit || reachedFloor
 
         val data = if (reachedFloor && floorIso != null) result.data.filterSince(floorIso) else result.data
 
@@ -756,6 +1065,7 @@ class SyncManager(
 
         return FetchResult(
             type = type, data = data, count = data.totalCount,
+            recordCount = result.recordCount, pageLimit = limit,
             nextCursor = nextOlderThan, anchorTimestamp = anchorTs, isDone = isLastChunk
         )
     }
@@ -808,7 +1118,7 @@ class SyncManager(
                 return FetchResult(type = type, quotaExceeded = true)
             }
             val count = result.data.totalCount
-            val isLastChunk = count < limit
+            val isLastChunk = pageCount(result) < limit
             if (result.data.isEmpty) {
                 logger("  $type: catch-up empty")
                 return FetchResult(type = type, nextChangeToken = realToken, isDone = true)
@@ -816,6 +1126,7 @@ class SyncManager(
             logger("  $type: catch-up $count samples")
             return FetchResult(
                 type = type, data = result.data, count = count,
+                recordCount = result.recordCount, pageLimit = limit,
                 nextCursor = result.maxTimestamp,
                 anchorTimestamp = result.maxTimestamp,
                 nextChangeToken = if (isLastChunk) realToken else CATCHUP_TOKEN_PREFIX + realToken,
@@ -831,16 +1142,19 @@ class SyncManager(
         }
 
         val deletedNote = if (changes.deletedCount > 0) ", ${changes.deletedCount} deleted" else ""
-        if (changes.data.isEmpty) {
+        val pageData = if (changes.deletedIds.isEmpty()) changes.data else changes.data.copy(
+            deleted = changes.deletedIds.map { UnifiedDeleted(it, payloadTypeName(type)) }
+        )
+        if (pageData.isEmpty) {
             logger("  $type: no new data$deletedNote")
             return FetchResult(type = type, nextChangeToken = changes.nextToken ?: token, isDone = true)
         }
 
-        val count = changes.data.totalCount
+        val count = pageData.totalCount
         val isLastChunk = !changes.hasMore
         logger("  $type: $count samples$deletedNote")
         return FetchResult(
-            type = type, data = changes.data, count = count,
+            type = type, data = pageData, count = count,
             nextChangeToken = changes.nextToken ?: token,
             isDone = isLastChunk
         )
@@ -861,16 +1175,23 @@ class SyncManager(
         }
 
         val count = result.data.totalCount
-        val isLastChunk = result.exhaustive || count < limit
+        val isLastChunk = result.exhaustive || pageCount(result) < limit
 
         logger("  $type: $count samples")
 
         return FetchResult(
             type = type, data = result.data, count = count,
+            recordCount = result.recordCount, pageLimit = limit,
             nextCursor = result.maxTimestamp, anchorTimestamp = result.maxTimestamp,
             isDone = isLastChunk
         )
     }
+
+    // Records that count against the read's pageSize: parent records when the provider
+    // reports them (a heart-rate series or sleep session expands into many samples/stages),
+    // otherwise the converted count.
+    private fun pageCount(result: ProviderReadResult): Int =
+        if (result.recordCount > 0) result.recordCount else result.data.totalCount
 
     private fun updateInMemoryProgress(
         typeIdentifier: String,
@@ -880,6 +1201,7 @@ class SyncManager(
         changeToken: String? = null,
     ) {
         val state = inMemoryState ?: return
+        if (!typeEpochCurrent(typeIdentifier)) return
         val progress = state.typeProgress.getOrPut(typeIdentifier) { TypeSyncProgress(typeIdentifier) }
         progress.sentCount += sentInChunk
         progress.isComplete = isComplete
@@ -890,6 +1212,10 @@ class SyncManager(
             state.completedTypes.add(typeIdentifier)
             progress.pendingAnchorTimestamp?.let { saveAnchor(typeIdentifier, it) }
             progress.pendingChangeToken?.let { saveChangeToken(typeIdentifier, it) }
+            // A full read of the type (initial export or resync) satisfies a pending resync.
+            if (state.fullExport || typeIdentifier in state.resyncTypes) {
+                completePendingResync(typeIdentifier)
+            }
         }
     }
 
@@ -904,7 +1230,11 @@ class SyncManager(
      */
     private fun encodeHealthPayload(data: UnifiedHealthData): ByteArray {
         val out = java.io.ByteArrayOutputStream(64 * 1024)
-        val writer = android.util.JsonWriter(java.io.OutputStreamWriter(out, Charsets.UTF_8))
+        // BufferedWriter is load-bearing: JsonWriter emits ~50 tiny writes per record and an
+        // unbuffered OutputStreamWriter allocates per call (GC pressure during upload).
+        val writer = android.util.JsonWriter(
+            java.io.BufferedWriter(java.io.OutputStreamWriter(out, Charsets.UTF_8), 32 * 1024)
+        )
         writer.beginObject()
         writer.name("provider").value(healthProvider.providerId)
         writer.name("sdkVersion").value(SyncDefaults.SDK_VERSION)
@@ -919,6 +1249,15 @@ class SyncManager(
         writeValue(writer, data.workouts.map { it.toMap() })
         writer.name("sleep")
         writeValue(writer, data.sleep.map { it.toMap() })
+        writer.name("deleted")
+        writer.beginArray()
+        for (d in data.deleted) {
+            writer.beginObject()
+            writer.name("id").value(d.id)
+            writer.name("type").value(d.type)
+            writer.endObject()
+        }
+        writer.endArray()
         writer.endObject()
         writer.endObject()
         writer.flush()
@@ -962,9 +1301,49 @@ class SyncManager(
     }
 
     private suspend fun sendHealthData(endpoint: String, data: UnifiedHealthData): SendResult {
-        val bytes = withContext(dispatchers.io) { encodeHealthPayload(data) }
+        uploadOverride?.let { return it(endpoint, data) }
+        val bytes = withContext(dispatchers.io) {
+            val raw = encodeHealthPayload(data)
+            val gzipped = gzip(raw)
+            val pct = if (raw.isNotEmpty()) 100L * gzipped.size / raw.size else 0
+            logger("Payload gzip: ${raw.size / 1024} KB -> ${gzipped.size / 1024} KB ($pct% of original)")
+            gzipped
+        }
         val body = bytes.toRequestBody("application/json".toMediaType())
-        return sendWithBody(endpoint, body, AtomicLong(bytes.size.toLong()))
+        return sendWithBody(endpoint, body, AtomicLong(bytes.size.toLong()), contentEncoding = "gzip")
+    }
+
+    private fun gzip(bytes: ByteArray): ByteArray {
+        val out = Buffer()
+        GzipSink(out).buffer().use { it.write(bytes) }
+        return out.readByteArray()
+    }
+
+    // Split a merged round into payloads of at most [maxItems] expanded items
+    // (records + workouts + sleep + tombstones), so a large dense-series read page is uploaded as
+    // several bounded POSTs. Items keep their order; each batch fills records, then
+    // workouts, then sleep up to the budget.
+    private fun chunkUnifiedData(data: UnifiedHealthData, maxItems: Int): List<UnifiedHealthData> {
+        if (data.totalCount <= maxItems) return listOf(data)
+
+        val batches = mutableListOf<UnifiedHealthData>()
+        var records = data.records
+        var workouts = data.workouts
+        var sleep = data.sleep
+        var deleted = data.deleted
+        while (records.isNotEmpty() || workouts.isNotEmpty() || sleep.isNotEmpty() || deleted.isNotEmpty()) {
+            var budget = maxItems
+            val rTake = minOf(budget, records.size); budget -= rTake
+            val wTake = minOf(budget, workouts.size); budget -= wTake
+            val sTake = minOf(budget, sleep.size); budget -= sTake
+            val dTake = minOf(budget, deleted.size)
+            batches.add(UnifiedHealthData(records.take(rTake), workouts.take(wTake), sleep.take(sTake), deleted.take(dTake)))
+            records = records.drop(rTake)
+            workouts = workouts.drop(wTake)
+            sleep = sleep.drop(sTake)
+            deleted = deleted.drop(dTake)
+        }
+        return batches
     }
 
     // MARK: - Payload Summary Logging
@@ -980,6 +1359,9 @@ class SyncManager(
         }
         if (data.workouts.isNotEmpty()) {
             typeCounts["workouts"] = data.workouts.size
+        }
+        if (data.deleted.isNotEmpty()) {
+            typeCounts["deleted"] = data.deleted.size
         }
 
         val totalCount = typeCounts.values.sum()
@@ -1000,13 +1382,12 @@ class SyncManager(
         tokenRefreshLock.withLock { isRefreshingToken = true }
         try {
             val refreshToken = secureStorage.getRefreshToken()
-            val apiBaseUrl = secureStorage.apiBaseUrl
-            if (refreshToken == null || apiBaseUrl == null) {
+            val url = secureStorage.getEndpoints()?.tokenRefresh
+            if (refreshToken == null || url == null) {
                 logger("Token refresh: missing credentials")
                 return@withContext TokenRefreshResult.AUTH_FAILURE
             }
 
-            val url = "$apiBaseUrl/token/refresh"
             val bodyMap = mapOf("refresh_token" to refreshToken)
             val body = json.encodeToString(bodyMap)
             val request = Request.Builder()
@@ -1048,7 +1429,14 @@ class SyncManager(
 
     // MARK: - Send with Auth Retry
 
-    private data class SendResult(val success: Boolean, val statusCode: Int?, val payloadSizeKb: Int)
+    internal data class SendResult(
+        val success: Boolean,
+        val statusCode: Int?,
+        val payloadSizeKb: Int,
+        // Server's per-user sync generation echoed on successful uploads; null when
+        // the backend predates it or the body couldn't be parsed.
+        val syncGeneration: Long? = null
+    )
 
     private suspend fun sendPayload(endpoint: String, payload: Map<String, Any>): SendResult {
         val requestBytes = AtomicLong(0)
@@ -1110,24 +1498,32 @@ class SyncManager(
         }
     }
 
-    private suspend fun sendWithBody(endpoint: String, body: okhttp3.RequestBody, requestBytes: AtomicLong? = null): SendResult =
+    private suspend fun sendWithBody(
+        endpoint: String,
+        body: okhttp3.RequestBody,
+        requestBytes: AtomicLong? = null,
+        contentEncoding: String? = null,
+    ): SendResult =
         withContext(dispatchers.io) {
             try {
                 val requestBuilder = Request.Builder()
                     .url(endpoint)
                     .post(body)
                     .header("Content-Type", "application/json")
+                contentEncoding?.let { requestBuilder.header("Content-Encoding", it) }
                 applyAuth(requestBuilder)
 
                 val response = httpClient.newCall(requestBuilder.build()).execute()
                 val sizeKb = ((requestBytes?.get() ?: 0L) / 1024).toInt()
                 val code = response.code
+                if (response.isSuccessful) {
+                    return@withContext SendResult(true, code, sizeKb, readSyncGeneration(response))
+                }
                 response.body?.close()
 
-                if (response.isSuccessful) return@withContext SendResult(true, code, sizeKb)
                 if (code == 401) {
                     logger("Got 401, refreshing token...")
-                    val retryOk = handle401(endpoint, body)
+                    val retryOk = handle401(endpoint, body, contentEncoding)
                     return@withContext SendResult(retryOk, if (retryOk) 200 else 401, sizeKb)
                 }
 
@@ -1138,7 +1534,18 @@ class SyncManager(
             }
         }
 
-    private suspend fun handle401(endpoint: String, body: okhttp3.RequestBody): Boolean {
+    /** Reads the server's per-user sync generation from a successful sync response.
+     *  Absent on older backends; null means "no signal", never "reset". Consumes
+     *  (and thereby closes) the response body. */
+    private fun readSyncGeneration(response: okhttp3.Response): Long? = try {
+        val text = response.body?.string()
+        if (text.isNullOrBlank()) null
+        else json.parseToJsonElement(text).jsonObject["sync_generation"]?.jsonPrimitive?.longOrNull
+    } catch (_: Exception) {
+        null
+    }
+
+    private suspend fun handle401(endpoint: String, body: okhttp3.RequestBody, contentEncoding: String? = null): Boolean {
         if (secureStorage.isApiKeyAuth) {
             emitAuthError(401)
             return false
@@ -1154,6 +1561,7 @@ class SyncManager(
                             .url(endpoint)
                             .post(body)
                             .header("Content-Type", "application/json")
+                        contentEncoding?.let { retryBuilder.header("Content-Encoding", it) }
                         applyAuth(retryBuilder, newCredential)
 
                         val retryResponse = httpClient.newCall(retryBuilder.build()).execute()
@@ -1205,18 +1613,20 @@ class SyncManager(
         "leanBodyMass" -> "LEAN_BODY_MASS"
         "flightsClimbed" -> "FLOORS_CLIMBED"
         "distanceWalkingRunning", "distanceCycling" -> "DISTANCE"
+        "elevationGained" -> "ELEVATION_GAINED"
+        "totalCaloriesBurned", "totalEnergy" -> "TOTAL_CALORIES_BURNED"
+        "speed", "cyclingSpeed", "runningSpeed" -> "SPEED"
+        "power", "cyclingPower", "runningPower" -> "POWER"
+        "stepsCadence" -> "STEPS_CADENCE"
+        "cyclingPedalingCadence", "cyclingCadence" -> "CYCLING_PEDALING_CADENCE"
         "water", "dietaryWater" -> "HYDRATION"
         in NutritionPayload.trackedTypeIds -> "NUTRITION"
         "vo2Max" -> "VO2_MAX"
         "respiratoryRate" -> "RESPIRATORY_RATE"
+        "skinTemperature" -> "SKIN_TEMPERATURE"
         "workout" -> "WORKOUT"
         "sleep" -> "SLEEP"
         else -> trackedTypeId.uppercase()
-    }
-
-    private fun buildLogsEndpoint(host: String, userId: String): String {
-        val h = if (host.endsWith("/")) host.dropLast(1) else host
-        return "$h/api/v1/sdk/users/$userId/logs"
     }
 
     private fun collectDeviceState(): Map<String, Any> {
@@ -1333,22 +1743,6 @@ class SyncManager(
         }
     }
 
-    // MARK: - Sync Endpoint
-
-    private fun buildSyncEndpoint(host: String, customSyncUrl: String?, userId: String): String {
-        if (customSyncUrl != null) {
-            if (customSyncUrl.contains("{user_id}") || customSyncUrl.contains("{userId}")) {
-                return customSyncUrl
-                    .replace("{userId}", userId)
-                    .replace("{user_id}", userId)
-            }
-            val normalizedBase = customSyncUrl.trimEnd('/')
-            return "$normalizedBase/sdk/users/$userId/sync"
-        }
-        val h = if (host.endsWith("/")) host.dropLast(1) else host
-        return "$h/api/v1/sdk/users/$userId/sync"
-    }
-
     // MARK: - Anchors
 
     private fun loadAnchors(): Map<String, Long> {
@@ -1360,7 +1754,7 @@ class SyncManager(
     }
 
     private fun saveAnchor(type: String, timestamp: Long) {
-        if (!writesAllowed()) return
+        if (!typeWritesAllowed(type)) return
         val current = loadAnchors().toMutableMap()
         current[type] = timestamp
         syncPrefs.edit().putString(
@@ -1377,7 +1771,7 @@ class SyncManager(
     }
 
     private fun saveChangeToken(type: String, token: String) {
-        if (!writesAllowed()) return
+        if (!typeWritesAllowed(type)) return
         if (token.startsWith(CATCHUP_TOKEN_PREFIX)) return
         val current = loadChangeTokens().toMutableMap()
         current[type] = token
@@ -1388,15 +1782,204 @@ class SyncManager(
         runBlocking {
             stateMutex.withLock {
                 syncEpoch.incrementAndGet()
-                syncPrefs.edit()
-                    .remove(StorageKeys.KEY_ANCHORS)
-                    .remove(StorageKeys.KEY_CHANGE_TOKENS)
-                    .putBoolean(fullDoneKey(), false)
-                    .commit()
+                synchronized(resyncLock) {
+                    syncPrefs.edit()
+                        .remove(StorageKeys.KEY_ANCHORS)
+                        .remove(StorageKeys.KEY_CHANGE_TOKENS)
+                        // The full export that follows re-reads every type; pending resyncs are moot.
+                        .remove(StorageKeys.KEY_RESYNC_TYPES)
+                        .remove(syncGenerationKey())
+                        .putBoolean(fullDoneKey(), false)
+                        .commit()
+                }
                 clearSyncSessionInternal()
             }
         }
         logger("Anchors reset - will perform full sync on next sync")
+    }
+
+    // MARK: - Per-type pause / resync
+
+    // Paused and pending-resync ids are the app's wrapper ids; the sync loop works on tracked
+    // ids (one per alias group). See [PerTypeSync] for the folding rule.
+
+    /** Tracked ids: the provider's, or the stored list when it has not been set yet (worker). */
+    private fun knownTrackedTypes(): Collection<String> =
+        healthProvider.getTrackedTypes().ifEmpty { secureStorage.getTrackedTypes().toSet() }
+
+    private fun pausedTrackedTypes(tracked: Collection<String>): Set<String> =
+        PerTypeSync.pausedTrackedTypes(
+            tracked, secureStorage.getRequestedTypes(), secureStorage.getPausedTypes().keys,
+            healthProvider::storageKey,
+        )
+
+    private fun loadPendingResyncs(): List<String> =
+        PerTypeSync.decodeIds(syncPrefs.getString(StorageKeys.KEY_RESYNC_TYPES, null))
+
+    private fun savePendingResyncs(ids: Collection<String>) {
+        syncPrefs.edit().putString(StorageKeys.KEY_RESYNC_TYPES, PerTypeSync.encodeIds(ids.distinct())).commit()
+    }
+
+    /** Tracked ids, among [activeTypes], with a pending resync. */
+    private fun pendingResyncTrackedTypes(activeTypes: Collection<String>): Set<String> =
+        PerTypeSync.trackedFor(loadPendingResyncs(), activeTypes, healthProvider::storageKey)
+
+    /** Pending resync wrapper ids that fold into a tracked, unpaused type. */
+    private fun actionablePendingResyncs(): List<String> {
+        val pending = loadPendingResyncs()
+        if (pending.isEmpty()) return emptyList()
+        return PerTypeSync.actionableResyncs(
+            pending, knownTrackedTypes(), secureStorage.getRequestedTypes(),
+            secureStorage.getPausedTypes().keys, healthProvider::storageKey,
+        )
+    }
+
+    private fun startPendingResyncs(state: SyncState, pending: Set<String>) {
+        if (pending.isEmpty()) return
+        val started = PerTypeSync.applyPendingResyncs(state, pending)
+        if (started.isNotEmpty()) {
+            logger("Sync: starting resync of ${started.joinToString()}")
+            persistStateToDisk()
+        }
+    }
+
+    /** Clears the pending resync ids that fold into [trackedId] once it was read in full. */
+    private fun completePendingResync(trackedId: String, outcome: String = "resync complete") {
+        synchronized(resyncLock) {
+            // Checked under the lock: a request made after this run read the type bumped the
+            // epoch first, so it is kept.
+            if (!typeWritesAllowed(trackedId)) return
+            val pending = loadPendingResyncs()
+            if (pending.isEmpty()) return
+            val key = epochKey(trackedId)
+            val remaining = pending.filter { it != trackedId && healthProvider.storageKey(it) != key }
+            if (remaining.size != pending.size) {
+                savePendingResyncs(remaining)
+                logger("  $trackedId: $outcome")
+            }
+        }
+    }
+
+    /**
+     * Records a resync for [typeIds] (wrapper ids, already filtered by the caller) and makes
+     * a running sync drop them, so it cannot store their old cursors afterwards.
+     */
+    fun scheduleResync(typeIds: Collection<String>) {
+        if (typeIds.isEmpty()) return
+        synchronized(resyncLock) {
+            // Epoch first: a run finishing the same type then cannot clear this request.
+            invalidateTypes(typeIds)
+            savePendingResyncs(loadPendingResyncs() + typeIds)
+        }
+    }
+
+    /**
+     * Of [typeIds] (wrapper ids, not paused), those a resync can apply to: they fold into a
+     * tracked type, and — while the initial export is unfinished — that export has already
+     * completed the type (the export reads the others anyway).
+     */
+    suspend fun resyncCandidates(typeIds: Collection<String>): List<String> {
+        val tracked = knownTrackedTypes()
+        val mapped = typeIds.filter {
+            PerTypeSync.trackedFor(listOf(it), tracked, healthProvider::storageKey).isNotEmpty()
+        }
+        if (hasCompletedInitialSync()) return mapped
+        val exported = stateMutex.withLock { (inMemoryState ?: loadSyncStateFromDisk())?.completedTypes?.toSet() }
+            ?: return emptyList()
+        return mapped.filter {
+            PerTypeSync.trackedFor(listOf(it), exported, healthProvider::storageKey).isNotEmpty()
+        }
+    }
+
+    /**
+     * Wrapper ids among [resumed] whose sync must restart from scratch: their alias group was
+     * fully paused, and the type either has no cursor or was paused for 30+ days.
+     * [pausedAt] is the paused list before the resume. Empty before the initial export
+     * finished: that export reads every unpaused type in full anyway.
+     */
+    fun resyncNeededOnResume(resumed: Collection<String>, pausedAt: Map<String, Long>): List<String> {
+        if (!hasCompletedInitialSync()) return emptyList()
+        val tracked = knownTrackedTypes()
+        val requested = secureStorage.getRequestedTypes()
+        val key = healthProvider::storageKey
+        val before = PerTypeSync.pausedTrackedTypes(tracked, requested, pausedAt.keys, key)
+        val after = PerTypeSync.pausedTrackedTypes(tracked, requested, pausedAt.keys - resumed.toSet(), key)
+        val tokens = loadChangeTokens()
+        val anchors = loadAnchors()
+        val now = System.currentTimeMillis()
+        val needed = (before - after).filter { type ->
+            val hasCursor = if (healthProvider.canTrackChanges(type)) tokens[type] != null else anchors[type] != null
+            PerTypeSync.needsResyncOnResume(PerTypeSync.pausedSince(type, requested, pausedAt, key), now, hasCursor)
+        }
+        return resumed.filter { PerTypeSync.trackedFor(listOf(it), needed, key).isNotEmpty() }
+    }
+
+    /**
+     * Invalidates the tracked types that pausing [typeIds] stopped, so a running sync drops
+     * them. Not the ids alone: pausing one alias of a record another alias still needs must
+     * leave that record in the run.
+     */
+    fun onTypesPaused(typeIds: Collection<String>) {
+        val tracked = knownTrackedTypes()
+        val stopped = pausedTrackedTypes(tracked).filter {
+            PerTypeSync.trackedFor(typeIds, listOf(it), healthProvider::storageKey).isNotEmpty()
+        }
+        invalidateTypes(stopped)
+    }
+
+    /**
+     * After the initial export: schedules a resync for every unpaused type it left without a
+     * change token (paused or dropped mid-export, resumed before the export ended).
+     */
+    private fun resyncTypesExportMissed() {
+        if (!writesAllowed() || !healthProvider.supportsChangeTracking()) return
+        val tracked = knownTrackedTypes()
+        val paused = pausedTrackedTypes(tracked)
+        val missed = PerTypeSync.typesMissingToken(
+            tracked.filter { it !in paused }, loadChangeTokens(), healthProvider::canTrackChanges,
+        )
+        if (missed.isEmpty()) return
+        logger("Sync: ${missed.joinToString()} missed the initial export, scheduling resync")
+        scheduleResync(missed)
+    }
+
+    /** Unfinished work the worker / foreground hook should run: an export, a resumable run or a resync. */
+    fun hasUnfinishedWork(): Boolean =
+        hasResumableSyncSession() || !hasCompletedInitialSync() || actionablePendingResyncs().isNotEmpty()
+
+    // MARK: - Sync Generation
+
+    // The server's per-user data generation, echoed on every sync response. It is
+    // bumped server-side when the user's synced data is deleted; a change means
+    // every local cursor points into a dataset that no longer exists, so the sync
+    // resets anchors and re-exports in full. Stored with the same lifecycle as the
+    // anchors it validates (cleared together in resetAnchors).
+    private fun syncGenerationKey(): String = "syncGeneration.${userKey()}"
+
+    private fun loadSyncGeneration(): Long? =
+        if (syncPrefs.contains(syncGenerationKey())) syncPrefs.getLong(syncGenerationKey(), 0L) else null
+
+    private fun saveSyncGeneration(value: Long) {
+        syncPrefs.edit().putLong(syncGenerationKey(), value).apply()
+    }
+
+    /** Applies a generation observed on an upload response. Returns true when the
+     *  generation changed (server data was reset): anchors are already cleared and
+     *  the caller must restart as a full export. A first-seen value is adopted
+     *  silently — "nothing stored" must never count as a mismatch, or every fresh
+     *  sign-in would trigger a second, redundant full export. */
+    private fun applyServerSyncGeneration(serverGeneration: Long?): Boolean {
+        if (serverGeneration == null) return false
+        val known = loadSyncGeneration()
+        if (known == null) {
+            saveSyncGeneration(serverGeneration)
+            return false
+        }
+        if (known == serverGeneration) return false
+        logger("Sync generation changed ($known -> $serverGeneration): server-side data was reset")
+        resetAnchors()
+        saveSyncGeneration(serverGeneration)
+        return true
     }
 
     private fun fullDoneKey(): String = "fullDone.${userKey()}"
@@ -1450,11 +2033,16 @@ class SyncManager(
         try { syncStateFile().delete() } catch (_: Exception) {}
     }
 
+    // `isSyncing` reports the process-wide lock: the background worker runs the sync on its
+    // own SyncManager instance, so this instance's flag would read false during it.
     fun getSyncStatus(): Map<String, Any?> {
         val state = inMemoryState ?: loadSyncStateFromDisk()
         // Whether the initial full export (whole history) has ever completed for
         // this user. While false, apps can show a "keep the app open" hint.
         val initialExportDone = hasCompletedInitialSync()
+        val pausedTypes = secureStorage.getPausedTypes().keys.toList()
+        val resyncingTypes = actionablePendingResyncs()
+        val syncState = if (processSyncLock.get()) "running" else expeditedSyncState()
         return if (state != null) {
             mapOf(
                 "hasResumableSession" to state.hasProgress,
@@ -1462,8 +2050,11 @@ class SyncManager(
                 "completedTypes" to state.completedTypes.size,
                 "isFullExport" to state.fullExport,
                 "initialExportDone" to initialExportDone,
-                "isSyncing" to isSyncing.get(),
-                "createdAt" to dateFormatter.format(java.time.Instant.ofEpochMilli(state.createdAt))
+                "isSyncing" to processSyncLock.get(),
+                "syncState" to syncState,
+                "createdAt" to dateFormatter.format(java.time.Instant.ofEpochMilli(state.createdAt)),
+                "pausedTypes" to pausedTypes,
+                "resyncingTypes" to resyncingTypes,
             )
         } else {
             mapOf(
@@ -1472,10 +2063,31 @@ class SyncManager(
                 "completedTypes" to 0,
                 "isFullExport" to false,
                 "initialExportDone" to initialExportDone,
-                "isSyncing" to isSyncing.get(),
-                "createdAt" to null
+                "isSyncing" to processSyncLock.get(),
+                "syncState" to syncState,
+                "createdAt" to null,
+                "pausedTypes" to pausedTypes,
+                "resyncingTypes" to resyncingTypes,
             )
         }
+    }
+
+    /**
+     * The one-off sync job (the one that runs the initial export): "scheduled" while WorkManager holds or runs it,
+     * "idle" when it is done or missing, "unknown" when WorkManager doesn't answer in time. The periodic job is
+     * always queued, so it is not counted.
+     */
+    private fun expeditedSyncState(): String = try {
+        runBlocking {
+            withTimeoutOrNull(SyncDefaults.WORK_INFO_TIMEOUT_MS) {
+                WorkManager.getInstance(context)
+                    .getWorkInfosForUniqueWorkFlow(SyncDefaults.WORK_NAME_EXPEDITED)
+                    .first()
+                    .map { it.state }
+            }
+        }?.let { if (isSyncWorkPending(it)) "scheduled" else "idle" } ?: "unknown"
+    } catch (e: Exception) {
+        "unknown"
     }
 
     fun hasResumableSyncSession(): Boolean {

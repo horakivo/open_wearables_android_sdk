@@ -27,10 +27,14 @@ class SecureStorage(private val context: Context) {
         private const val KEY_USER_ID = "userId"
         private const val KEY_API_KEY = "apiKey"
 
-        private const val KEY_HOST = "host"
-        private const val KEY_CUSTOM_SYNC_URL = "customSyncUrl"
+        private const val KEY_ENDPOINT_SYNC = "endpointSync"
+        private const val KEY_ENDPOINT_LOGS = "endpointLogs"
+        private const val KEY_ENDPOINT_TOKEN_REFRESH = "endpointTokenRefresh"
+        private const val KEY_ENDPOINT_DISCONNECT = "endpointDisconnect"
         private const val KEY_SYNC_ACTIVE = "syncActive"
         private const val KEY_TRACKED_TYPES = "trackedTypes"
+        private const val KEY_REQUESTED_TYPES = "requestedTypes"
+        private const val KEY_PAUSED_TYPES_PREFIX = "pausedTypes."
         private const val KEY_HEALTH_PROVIDER = "healthProvider"
         private const val KEY_APP_INSTALLED = "appInstalled"
         private const val KEY_SYNC_DAYS_BACK = "syncDaysBack"
@@ -166,21 +170,27 @@ class SecureStorage(private val context: Context) {
         return getRefreshToken() != null
     }
 
-    // MARK: - Host (not sensitive, stored in config prefs)
+    // MARK: - Endpoints (persisted so the background worker reaches the same server)
 
-    fun saveHost(host: String) {
-        configPrefs.edit().putString(KEY_HOST, host).apply()
+    fun saveEndpoints(endpoints: Endpoints?) {
+        configPrefs.edit()
+            .putString(KEY_ENDPOINT_SYNC, endpoints?.sync)
+            .putString(KEY_ENDPOINT_LOGS, endpoints?.logs)
+            .putString(KEY_ENDPOINT_TOKEN_REFRESH, endpoints?.tokenRefresh)
+            .putString(KEY_ENDPOINT_DISCONNECT, endpoints?.disconnect)
+            .apply()
     }
 
-    fun getHost(): String? = configPrefs.getString(KEY_HOST, null)
-
-    // MARK: - Custom Sync URL
-
-    fun saveCustomSyncUrl(url: String) {
-        configPrefs.edit().putString(KEY_CUSTOM_SYNC_URL, url).apply()
+    fun getEndpoints(): Endpoints? {
+        val sync = configPrefs.getString(KEY_ENDPOINT_SYNC, null) ?: return null
+        val logs = configPrefs.getString(KEY_ENDPOINT_LOGS, null) ?: return null
+        return Endpoints(
+            sync = sync,
+            logs = logs,
+            tokenRefresh = configPrefs.getString(KEY_ENDPOINT_TOKEN_REFRESH, null),
+            disconnect = configPrefs.getString(KEY_ENDPOINT_DISCONNECT, null),
+        )
     }
-
-    fun getCustomSyncUrl(): String? = configPrefs.getString(KEY_CUSTOM_SYNC_URL, null)
 
     // MARK: - Sync Active State
 
@@ -217,6 +227,31 @@ class SecureStorage(private val context: Context) {
         }
     }
 
+    // MARK: - Requested Types (as the app sent them, before alias folding)
+
+    fun saveRequestedTypes(types: List<String>) {
+        configPrefs.edit().putString(KEY_REQUESTED_TYPES, PerTypeSync.encodeIds(types)).apply()
+    }
+
+    /** Ids the app last passed to `requestAuthorization`; empty when never stored. */
+    fun getRequestedTypes(): List<String> =
+        PerTypeSync.decodeIds(configPrefs.getString(KEY_REQUESTED_TYPES, null))
+
+    // MARK: - Paused Types (per user; wiped with the rest of the config on sign-out)
+
+    private fun pausedTypesKey(): String {
+        val userId = try { getUserId() } catch (_: Exception) { null }
+        return KEY_PAUSED_TYPES_PREFIX + if (userId.isNullOrEmpty()) "user.none" else "user.$userId"
+    }
+
+    fun savePausedTypes(pausedAt: Map<String, Long>) {
+        configPrefs.edit().putString(pausedTypesKey(), PerTypeSync.encodePaused(pausedAt)).commit()
+    }
+
+    /** Paused wrapper ids, in pause order, with the epoch ms each was paused at. */
+    fun getPausedTypes(): LinkedHashMap<String, Long> =
+        PerTypeSync.decodePaused(configPrefs.getString(pausedTypesKey(), null))
+
     // MARK: - Sync Days Back
 
     fun saveSyncDaysBack(days: Int) {
@@ -234,14 +269,6 @@ class SecureStorage(private val context: Context) {
 
     fun getProvider(): String? = configPrefs.getString(KEY_HEALTH_PROVIDER, null)
 
-    // MARK: - API Base URL (derived from host)
-
-    val apiBaseUrl: String?
-        get() {
-            val host = getHost() ?: return null
-            val h = if (host.endsWith("/")) host.dropLast(1) else host
-            return "$h/api/v1"
-        }
 
     // MARK: - Clear
 

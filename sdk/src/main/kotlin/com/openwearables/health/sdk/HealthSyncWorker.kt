@@ -17,8 +17,10 @@ class HealthSyncWorker(
 ) : CoroutineWorker(context, params) {
 
     companion object {
-        const val KEY_HOST = "host"
-        const val KEY_CUSTOM_SYNC_URL = "customSyncUrl"
+        private const val LOCK_POLL_MS = 2_000L
+        // Under the 10 minutes WorkManager gives a worker, so the wait ends in a retry
+        // instead of the worker being stopped.
+        private const val LOCK_WAIT_MS = 8L * 60L * 1000L
     }
 
     override suspend fun doWork(): Result {
@@ -39,14 +41,7 @@ class HealthSyncWorker(
             return Result.success()
         }
 
-        if (SyncManager.processSyncLock.get()) {
-            android.util.Log.d("HealthSyncWorker", "Skipping — another sync is already running")
-            return Result.success()
-        }
-
-        val host = inputData.getString(KEY_HOST) ?: secureStorage.getHost()
-        if (host.isNullOrEmpty()) return Result.failure()
-        val customSyncUrl = inputData.getString(KEY_CUSTOM_SYNC_URL) ?: secureStorage.getCustomSyncUrl()
+        if (secureStorage.getEndpoints() == null) return Result.failure()
 
         val dispatchers = DefaultDispatcherProvider()
         val provider = createProvider(applicationContext, secureStorage, dispatchers)
@@ -54,6 +49,28 @@ class HealthSyncWorker(
             applicationContext, secureStorage, provider, dispatchers,
             { android.util.Log.d("HealthSyncWorker", it) }
         )
+
+        // Resolved from stored tracked types: the provider's are set further down.
+        val exportUnfinished = syncManager.hasUnfinishedWork()
+        if (SyncManager.processSyncLock.get() && !exportUnfinished) {
+            android.util.Log.d("HealthSyncWorker", "Skipping — another sync is already running")
+            return Result.success()
+        }
+
+        // An unfinished export already running in the app process (e.g. the host app's
+        // syncNow on open): wait for it instead of skipping, so this run continues
+        // whatever is left.
+        if (SyncManager.processSyncLock.get()) {
+            android.util.Log.d("HealthSyncWorker", "Waiting for the running sync to finish")
+            val waitUntil = System.currentTimeMillis() + LOCK_WAIT_MS
+            while (SyncManager.processSyncLock.get()) {
+                if (System.currentTimeMillis() > waitUntil) {
+                    android.util.Log.w("HealthSyncWorker", "Running sync did not finish in time — retrying later")
+                    return Result.retry()
+                }
+                kotlinx.coroutines.delay(LOCK_POLL_MS)
+            }
+        }
 
         return try {
             val trackedTypes = secureStorage.getTrackedTypes()
@@ -64,15 +81,16 @@ class HealthSyncWorker(
             }
 
             android.util.Log.d("HealthSyncWorker", "Background sync (provider: ${provider.providerId})")
-            syncManager.syncNow(host, customSyncUrl, fullExport = false, background = true)
+            syncManager.syncNow(fullExport = false, background = true)
 
             val hitQuota = SyncManager.quotaBackoffPending.getAndSet(false)
             if (hitQuota) {
-                syncManager.scheduleExpeditedSync(
-                    host, customSyncUrl, initialDelayMs = SyncDefaults.QUOTA_BACKOFF_MS,
-                )
-            } else if (syncManager.hasResumableSyncSession() || !syncManager.hasCompletedInitialExport()) {
-                syncManager.scheduleExpeditedSync(host, customSyncUrl)
+                syncManager.scheduleExpeditedSync(initialDelayMs = SyncDefaults.QUOTA_BACKOFF_MS)
+            } else if (syncManager.hasUnfinishedWork()) {
+                // A run that stopped short (upload failed, token mint failed) would fail the
+                // same way right away; retry after a pause instead of in a tight loop.
+                if (syncManager.lastRunCompleted) syncManager.scheduleExpeditedSync()
+                else syncManager.scheduleExpeditedSync(initialDelayMs = SyncDefaults.INCOMPLETE_RUN_RETRY_MS)
             }
 
             Result.success()

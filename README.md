@@ -19,8 +19,8 @@ Native Android SDK for reading and syncing health data from **Samsung Health** a
 
 | Category | Types |
 |----------|-------|
-| **Activity** | steps, distanceWalkingRunning, distanceCycling, flightsClimbed |
-| **Energy** | activeEnergy, basalEnergy |
+| **Activity** | steps, distanceWalkingRunning, distanceCycling, flightsClimbed, elevationGained, speed, power, stepsCadence, cyclingCadence |
+| **Energy** | activeEnergy, basalEnergy, totalEnergy |
 | **Heart** | heartRate, restingHeartRate, heartRateVariabilitySDNN, vo2Max, oxygenSaturation |
 | **Respiratory** | respiratoryRate |
 | **Body** | bodyMass, height, bodyFatPercentage, leanBodyMass, bodyTemperature |
@@ -146,9 +146,16 @@ val sdk = OpenWearablesHealthSDK.getInstance()
 ### Configure
 
 ```kotlin
+// Every URL the SDK calls; `{user_id}` (and `{provider}` in `disconnect`) are filled in.
+// `tokenRefresh` and `disconnect` are optional; without them the SDK does not refresh
+// tokens (API-key sign-in) and sign-out skips the server-side disconnect.
 sdk.configure(
-    host = "https://api.example.com",
-    customSyncUrl = null  // optional: override the sync endpoint
+    Endpoints(
+        sync = "https://api.example.com/api/v1/sdk/users/{user_id}/sync",
+        logs = "https://api.example.com/api/v1/sdk/users/{user_id}/logs",
+        tokenRefresh = "https://api.example.com/api/v1/token/refresh",
+        disconnect = "https://api.example.com/api/v1/users/{user_id}/connections/{provider}",
+    )
 )
 ```
 
@@ -250,6 +257,32 @@ sdk.resetAnchors()
 sdk.stopBackgroundSync()
 ```
 
+### Per-type Pause / Resume / Resync
+
+Ids are the app's type ids (`"heartRate"`, `"distanceCycling"`, ...), stored as sent.
+
+```kotlin
+// Stop syncing a type; the server keeps what it has. Never prompts for permissions.
+sdk.pauseTypes(listOf("heartRate"))
+
+// Sync it again from its kept change token (edits and deletions made meanwhile arrive).
+// A type without a token, or paused for 30+ days, is resynced instead.
+sdk.resumeTypes(listOf("heartRate"))
+
+sdk.getPausedTypes() // ["heartRate"]; cheap enough to poll
+
+// Re-read a type's whole history (bounded by syncDaysBack) and upload it again.
+// Returns once scheduled. Paused types are ignored.
+sdk.resyncTypes(listOf("sleep"))   // suspend
+
+sdk.getSyncStatus()["pausedTypes"]     // List<String>
+sdk.getSyncStatus()["resyncingTypes"]  // List<String>, pending or running
+```
+
+- Health Connect reads some ids from one record (`distanceWalkingRunning` / `distanceCycling`, the blood-pressure ids). That record stops syncing only once every id the app requested for it is paused.
+- The paused list is per user, survives `resetAnchors()` and `requestAuthorization()`, and is cleared by `signOut()`. Pending resyncs are dropped by `resetAnchors()` (the full export it starts covers them).
+- Resync uploads use the normal sync payload; they are not marked as historical.
+
 ### Sign Out
 
 ```kotlin
@@ -296,7 +329,7 @@ sdk.destroy()
 
 ### Sync Endpoint
 
-Data is POSTed to `{host}/api/v1/sdk/users/{userId}/sync` (or `customSyncUrl` if configured) as JSON:
+Data is POSTed to the configured `sync` endpoint as JSON:
 
 ```json
 {

@@ -183,6 +183,20 @@ class HealthConnectManager(
 
     override fun getTrackedTypes(): Set<String> = trackedTypeIds
 
+    override fun storageKey(typeId: String): String? = mapToRecordClass(typeId)?.qualifiedName
+
+    override suspend fun hasReadPermission(typeId: String): Boolean = withContext(dispatchers.io) {
+        val recordClass = mapToRecordClass(typeId) ?: return@withContext false
+        if (client == null) withContext(dispatchers.main) { connect() }
+        val hcClient = client ?: return@withContext true
+        try {
+            HealthPermission.getReadPermission(recordClass) in hcClient.permissionController.getGrantedPermissions()
+        } catch (e: Exception) {
+            logger("  $typeId: permission check failed: ${e.javaClass.simpleName}: ${e.message}")
+            true
+        }
+    }
+
     override fun isAvailable(): Boolean {
         return try {
             HealthConnectClient.getSdkStatus(context) == HealthConnectClient.SDK_AVAILABLE
@@ -472,6 +486,9 @@ class HealthConnectManager(
                 "ovulationTestResult" -> readRecordType<OvulationTestRecord>(hcClient, typeId, sinceTimestamp, limit, ascending, olderThanTimestamp) { convertOvulationTest(it) }
                 "sexualActivity" -> readRecordType<SexualActivityRecord>(hcClient, typeId, sinceTimestamp, limit, ascending, olderThanTimestamp) { convertSexualActivity(it) }
                 "basalBodyTemperature" -> readRecordType<BasalBodyTemperatureRecord>(hcClient, typeId, sinceTimestamp, limit, ascending, olderThanTimestamp) { convertBasalBodyTemperature(it) }
+                "elevationGained" -> readRecordType<ElevationGainedRecord>(hcClient, typeId, sinceTimestamp, limit, ascending, olderThanTimestamp) { convertElevationGained(it) }
+                "stepsCadence" -> readRecordType<StepsCadenceRecord>(hcClient, typeId, sinceTimestamp, limit, ascending, olderThanTimestamp) { convertStepsCadence(it) }
+                "skinTemperature" -> readRecordType<SkinTemperatureRecord>(hcClient, typeId, sinceTimestamp, limit, ascending, olderThanTimestamp) { convertSkinTemperature(it) }
                 "workout" -> readWorkouts(hcClient, sinceTimestamp, limit, ascending, olderThanTimestamp)
                 "sleep" -> readSleep(hcClient, sinceTimestamp, limit, ascending, olderThanTimestamp)
                 else -> ProviderReadResult(UnifiedHealthData(), null, null)
@@ -519,25 +536,30 @@ class HealthConnectManager(
             try {
                 var current = token
                 var upserts = mutableListOf<Record>()
-                var deleted = 0
+                val deletedIds = mutableListOf<String>()
                 var hasMore: Boolean
                 do {
                     val response = hcClient.getChanges(current)
                     for (change in response.changes) {
                         when (change) {
                             is UpsertionChange -> upserts.add(change.record)
-                            is DeletionChange -> deleted++
+                            // Sent to the server as tombstones. An in-place update that
+                            // shrinks a series is not covered (no tombstone for the dropped
+                            // children); providers rewrite series via delete + insert.
+                            is DeletionChange -> deletedIds.add(change.recordId)
                         }
                     }
                     current = response.nextChangesToken
                     hasMore = response.hasMore
-                } while (hasMore && upserts.isEmpty())
+                } while (hasMore && upserts.isEmpty() && deletedIds.isEmpty())
+                val deleted = deletedIds.size
 
                 if (upserts.isEmpty()) {
                     return@withContext ChangeReadResult(
                         nextToken = current,
                         hasMore = hasMore,
                         deletedCount = deleted,
+                        deletedIds = deletedIds,
                     )
                 }
 
@@ -548,6 +570,7 @@ class HealthConnectManager(
                     hasMore = hasMore,
                     upsertCount = upserts.size,
                     deletedCount = deleted,
+                    deletedIds = deletedIds,
                 )
             } catch (e: SecurityException) {
                 logger("  $typeId: missing permission, skipping changes")
@@ -617,6 +640,12 @@ class HealthConnectManager(
             "ovulationTestResult" -> convertFiltered(typeId, records.filterIsInstance<OvulationTestRecord>()) { convertOvulationTest(it) }
             "sexualActivity" -> convertFiltered(typeId, records.filterIsInstance<SexualActivityRecord>()) { convertSexualActivity(it) }
             "basalBodyTemperature" -> convertFiltered(typeId, records.filterIsInstance<BasalBodyTemperatureRecord>()) { convertBasalBodyTemperature(it) }
+            "elevationGained" ->
+                convertFiltered(typeId, records.filterIsInstance<ElevationGainedRecord>()) { convertElevationGained(it) }
+            "stepsCadence" ->
+                convertFiltered(typeId, records.filterIsInstance<StepsCadenceRecord>()) { convertStepsCadence(it) }
+            "skinTemperature" ->
+                convertFiltered(typeId, records.filterIsInstance<SkinTemperatureRecord>()) { convertSkinTemperature(it) }
             "workout" -> {
                 val sessions = records.filterIsInstance<ExerciseSessionRecord>()
                 val (plausible, _) = filterRecordsWithImplausibleTimestamps("workout", sessions)
@@ -662,14 +691,21 @@ class HealthConnectManager(
             pageSize = limit
         )
 
+        val readStart = System.nanoTime()
         val response = client.readRecords(request)
-        if (response.records.isEmpty()) return ProviderReadResult(UnifiedHealthData(), null, null)
+        val readMs = (System.nanoTime() - readStart) / 1_000_000
+        if (response.records.isEmpty()) {
+            logger("  ${typeId}: readRecords IPC ${readMs}ms, 0 records")
+            return ProviderReadResult(UnifiedHealthData(), null, null)
+        }
 
         val (plausibleRecords, rejectedCount) = filterRecordsWithImplausibleTimestamps(typeId, response.records)
         if (plausibleRecords.isEmpty()) return ProviderReadResult(UnifiedHealthData(), null, null)
 
-        logger("Read ${plausibleRecords.size} ${T::class.simpleName} records${if (!ascending) " (newest first)" else ""}")
+        val convertStart = System.nanoTime()
         val result = convert(plausibleRecords)
+        val convertMs = (System.nanoTime() - convertStart) / 1_000_000
+        logger("  ${typeId}: pageSize=$limit, got ${response.records.size} ${T::class.simpleName}; readRecords IPC ${readMs}ms, convert ${convertMs}ms${if (!ascending) " (newest first)" else ""}")
 
         val minTs = if (!ascending && plausibleRecords.isNotEmpty()) {
             // Use startTime (minus 1ms) rather than endTime so the next
@@ -680,7 +716,7 @@ class HealthConnectManager(
             getRecordStartMillis(plausibleRecords.last())?.minus(1)
         } else null
 
-        return ProviderReadResult(result.data, result.maxTimestamp, minTs)
+        return ProviderReadResult(result.data, result.maxTimestamp, minTs, recordCount = response.records.size)
     }
 
     private fun getRecordStartMillis(record: Record): Long? = when (record) {
@@ -708,6 +744,9 @@ class HealthConnectManager(
         is SpeedRecord -> record.startTime.toEpochMilli()
         is TotalCaloriesBurnedRecord -> record.startTime.toEpochMilli()
         is CyclingPedalingCadenceRecord -> record.startTime.toEpochMilli()
+        is ElevationGainedRecord -> record.startTime.toEpochMilli()
+        is StepsCadenceRecord -> record.startTime.toEpochMilli()
+        is SkinTemperatureRecord -> record.startTime.toEpochMilli()
         is ExerciseSessionRecord -> record.startTime.toEpochMilli()
         is SleepSessionRecord -> record.startTime.toEpochMilli()
         else -> null
@@ -740,6 +779,9 @@ class HealthConnectManager(
         is SpeedRecord -> record.endTime.toEpochMilli()
         is TotalCaloriesBurnedRecord -> record.endTime.toEpochMilli()
         is CyclingPedalingCadenceRecord -> record.endTime.toEpochMilli()
+        is ElevationGainedRecord -> record.endTime.toEpochMilli()
+        is StepsCadenceRecord -> record.endTime.toEpochMilli()
+        is SkinTemperatureRecord -> record.endTime.toEpochMilli()
         is ExerciseSessionRecord -> record.endTime.toEpochMilli()
         is SleepSessionRecord -> record.endTime.toEpochMilli()
         else -> null
@@ -1292,6 +1334,55 @@ class HealthConnectManager(
         return ProviderReadResult(UnifiedHealthData(records = unified), maxTs)
     }
 
+    private fun convertElevationGained(records: List<ElevationGainedRecord>): ProviderReadResult {
+        var maxTs: Long? = null
+        val unified = records.map { r ->
+            val end = r.endTime.toEpochMilli(); if (maxTs == null || end > maxTs!!) maxTs = end
+            UnifiedRecord(r.metadata.id, "ELEVATION_GAINED", instantToIso(r.startTime), instantToIso(r.endTime),
+                zoneStr(r.startZoneOffset), buildSource(r.metadata), r.elevation.inMeters, "m", null, null)
+        }
+        return ProviderReadResult(UnifiedHealthData(records = unified), maxTs)
+    }
+
+    /**
+     * One record per night: the mean of the record's deltas from the device's own baseline, in °C.
+     * A delta stays a delta even when the device also reports the baseline — a relative series keeps
+     * every night on the same scale, which is what a per-user baseline needs.
+     */
+    private fun convertSkinTemperature(records: List<SkinTemperatureRecord>): ProviderReadResult {
+        var maxTs: Long? = null
+        val unified = records.mapNotNull { r ->
+            if (r.deltas.isEmpty()) return@mapNotNull null
+            val ts = r.endTime.toEpochMilli(); if (maxTs == null || ts > maxTs!!) maxTs = ts
+            val meanDelta = r.deltas.map { it.delta.inCelsius }.average()
+            val meta = mutableMapOf<String, Any?>("relative" to true, "sampleCount" to r.deltas.size)
+            r.baseline?.let { meta["baselineCelsius"] = it.inCelsius }
+            if (r.measurementLocation != SkinTemperatureRecord.MEASUREMENT_LOCATION_UNKNOWN)
+                meta["measurementLocation"] = SkinTemperatureRecord.MEASUREMENT_LOCATION_INT_TO_STRING_MAP[r.measurementLocation]
+            UnifiedRecord(r.metadata.id, "SKIN_TEMPERATURE", instantToIso(r.startTime), instantToIso(r.endTime),
+                zoneStr(r.startZoneOffset), buildSource(r.metadata), meanDelta, "degC", null, meta)
+        }
+        return ProviderReadResult(UnifiedHealthData(records = unified), maxTs)
+    }
+
+    // StepsCadenceRecord carries per-instant samples, expanded per sample under the parent id.
+    private fun convertStepsCadence(records: List<StepsCadenceRecord>): ProviderReadResult {
+        var maxTs: Long? = null
+        val unified = mutableListOf<UnifiedRecord>()
+        for (r in records) {
+            val parentId = r.metadata.id
+            val source = buildSource(r.metadata)
+            val zo = zoneStr(r.startZoneOffset)
+            for ((idx, sample) in r.samples.withIndex()) {
+                val ts = sample.time.toEpochMilli(); if (maxTs == null || ts > maxTs!!) maxTs = ts
+                val iso = instantToIso(sample.time)
+                unified.add(UnifiedRecord("$parentId-s$idx", "STEPS_CADENCE", iso, iso, zo, source,
+                    sample.rate, "steps/min", parentId, null))
+            }
+        }
+        return ProviderReadResult(UnifiedHealthData(records = unified), maxTs)
+    }
+
     private fun convertRespiratoryRate(records: List<RespiratoryRateRecord>): ProviderReadResult {
         var maxTs: Long? = null
         val unified = records.map { r ->
@@ -1334,6 +1425,7 @@ class HealthConnectManager(
                 TimeRangeFilter.before(Instant.now())
         }
 
+        val readStart = System.nanoTime()
         val response = client.readRecords(
             ReadRecordsRequest(
                 recordType = ExerciseSessionRecord::class,
@@ -1342,12 +1434,14 @@ class HealthConnectManager(
                 pageSize = limit
             )
         )
+        val readMs = (System.nanoTime() - readStart) / 1_000_000
+        logger("  workout: pageSize=$limit, got ${response.records.size} session(s); readRecords IPC ${readMs}ms")
         if (response.records.isEmpty()) return ProviderReadResult(UnifiedHealthData(), null, null)
 
         val (plausibleRecords, rejectedCount) = filterRecordsWithImplausibleTimestamps("workout", response.records)
         if (plausibleRecords.isEmpty()) return ProviderReadResult(UnifiedHealthData(), null, null)
 
-        return convertWorkoutRecords(client, plausibleRecords, ascending)
+        return convertWorkoutRecords(client, plausibleRecords, ascending).copy(recordCount = response.records.size)
     }
 
     private suspend fun convertWorkoutRecords(
@@ -1356,7 +1450,8 @@ class HealthConnectManager(
         ascending: Boolean,
     ): ProviderReadResult {
         var maxTs: Long? = null
-        val sideQueryBudget = intArrayOf(WORKOUT_SIDE_QUERIES_PER_PAGE)
+        // Disabled with attachLinkedWorkoutMetrics below.
+        // val sideQueryBudget = intArrayOf(WORKOUT_SIDE_QUERIES_PER_PAGE)
         val workouts = plausibleRecords.map { r ->
             val end = r.endTime.toEpochMilli(); if (maxTs == null || end > maxTs!!) maxTs = end
             val source = buildSource(r.metadata)
@@ -1375,7 +1470,13 @@ class HealthConnectManager(
             // duration, so ``workout_details`` rows landed completely
             // empty for every HC-sourced workout. See Bug 1 in the
             // Peloton upstream issue for details.
-            attachLinkedWorkoutMetrics(client, r, values, sideQueryBudget)
+            //
+            // Disabled: Health Connect stores none of these aggregates on the session; they are
+            // derived from extra readRecords calls per workout (quota and time). The samples
+            // already sync as their own record types (heart rate, power, speed, distance, total
+            // calories, cadence), and the backend binds them to the workout by time window and
+            // source.
+            // attachLinkedWorkoutMetrics(client, r, values, sideQueryBudget)
 
             val segments = r.segments.map { seg ->
                 mapOf<String, Any?>(
@@ -1678,6 +1779,7 @@ class HealthConnectManager(
                 TimeRangeFilter.before(Instant.now())
         }
 
+        val readStart = System.nanoTime()
         val response = client.readRecords(
             ReadRecordsRequest(
                 recordType = SleepSessionRecord::class,
@@ -1686,12 +1788,15 @@ class HealthConnectManager(
                 pageSize = limit
             )
         )
+        val readMs = (System.nanoTime() - readStart) / 1_000_000
         if (response.records.isEmpty()) return ProviderReadResult(UnifiedHealthData(), null, null)
 
         val (plausibleRecords, rejectedCount) = filterRecordsWithImplausibleTimestamps("sleep", response.records)
         if (plausibleRecords.isEmpty()) return ProviderReadResult(UnifiedHealthData(), null, null)
 
-        return convertSleepRecords(plausibleRecords, ascending)
+        val result = convertSleepRecords(plausibleRecords, ascending)
+        logger("  sleep: pageSize=$limit, got ${response.records.size} session(s) -> ${result.data.sleep.size} stage record(s); readRecords IPC ${readMs}ms")
+        return result.copy(recordCount = response.records.size)
     }
 
     private fun convertSleepRecords(
@@ -1797,6 +1902,9 @@ class HealthConnectManager(
         "ovulationTestResult" -> OvulationTestRecord::class
         "sexualActivity" -> SexualActivityRecord::class
         "basalBodyTemperature" -> BasalBodyTemperatureRecord::class
+        "elevationGained" -> ElevationGainedRecord::class
+        "stepsCadence" -> StepsCadenceRecord::class
+        "skinTemperature" -> SkinTemperatureRecord::class
         "workout" -> ExerciseSessionRecord::class
         "sleep" -> SleepSessionRecord::class
         else -> null
