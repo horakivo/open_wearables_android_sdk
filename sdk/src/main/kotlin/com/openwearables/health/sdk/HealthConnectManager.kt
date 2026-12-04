@@ -7,6 +7,7 @@ import android.content.Intent
 import android.os.Build
 import android.os.SystemClock
 import androidx.activity.ComponentActivity
+import androidx.lifecycle.Lifecycle
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContract
 import androidx.health.connect.client.HealthConnectClient
@@ -24,6 +25,8 @@ import androidx.health.connect.client.time.TimeRangeFilter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.lang.ref.WeakReference
 import java.time.Instant
@@ -54,6 +57,8 @@ class HealthConnectManager(
     /** Health Connect's dialog that asks the user to share one exercise route. */
     private var routeLauncher: ActivityResultLauncher<String>? = null
     private var pendingRouteResult: CompletableDeferred<ExerciseRoute?>? = null
+    /** One route dialog at a time: its result is delivered to whichever request is pending. */
+    private val routeRequest = Mutex()
     private var launcherRegistered = false
     private var activityRef: WeakReference<Activity>? = activity?.let { WeakReference(it) }
 
@@ -142,6 +147,8 @@ class HealthConnectManager(
         appPermissionLauncher?.unregister()
         routeLauncher?.unregister()
         routeLauncher = null
+        // The screen that would deliver the dialog's result is gone.
+        pendingRouteResult?.complete(null)
         permissionLauncher = null
         appPermissionLauncher = null
         appPermissionContract = null
@@ -196,20 +203,13 @@ class HealthConnectManager(
 
     override fun storageKey(typeId: String): String? = mapToRecordClass(typeId)?.qualifiedName
 
-    /** Sessions come with their routes once the user allowed all routes, and a route is thousands of points. */
-    override suspend fun maxPageSize(typeId: String): Int? = withContext(dispatchers.io) {
-        if (typeId != "workout") return@withContext null
-        val hcClient = client ?: return@withContext null
-        try {
-            if (READ_EXERCISE_ROUTES in hcClient.permissionController.getGrantedPermissions()) {
-                WorkoutRoutes.WORKOUTS_PER_PAGE
-            } else null
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            null
-        }
-    }
+    /**
+     * A session may come with its route, thousands of points, and whether it does can change
+     * during a run (access granted, app sent to the background), so sessions are always read
+     * in small pages.
+     */
+    override suspend fun maxPageSize(typeId: String): Int? =
+        if (typeId == "workout") WorkoutRoutes.WORKOUTS_PER_PAGE else null
 
     override suspend fun hasReadPermission(typeId: String): Boolean = withContext(dispatchers.io) {
         val recordClass = mapToRecordClass(typeId) ?: return@withContext false
@@ -445,69 +445,92 @@ class HealthConnectManager(
      * app's first grant. So this opens the dialog for the newest session of the last 30 days
      * whose route another app wrote. Must run while the app is on screen.
      */
-    internal suspend fun requestExerciseRouteAccess(): WorkoutRouteAccess {
-        if (hasExerciseRouteAccess()) return WorkoutRouteAccess.GRANTED
-        val hcClient = client ?: return WorkoutRouteAccess.UNAVAILABLE
-        val launcher = routeLauncher ?: return WorkoutRouteAccess.UNAVAILABLE.also {
-            logger("Exercise routes: no launcher registered, cannot ask for access")
-        }
+    internal suspend fun requestExerciseRouteAccess(): WorkoutRouteAccess = routeRequest.withLock {
+        if (hasExerciseRouteAccess()) return@withLock WorkoutRouteAccess.GRANTED
+        val hcClient = client ?: return@withLock WorkoutRouteAccess.UNAVAILABLE
         val recordId = try {
-            withContext(dispatchers.io) {
-                hcClient.readRecords(
-                    ReadRecordsRequest(
-                        recordType = ExerciseSessionRecord::class,
-                        timeRangeFilter = TimeRangeFilter.after(Instant.now().minus(ROUTE_DIALOG_WINDOW)),
-                        ascendingOrder = false,
-                        pageSize = ROUTE_DIALOG_CANDIDATES,
-                    )
-                ).records.firstOrNull { it.exerciseRouteResult is ExerciseRouteResult.ConsentRequired }?.metadata?.id
-            }
+            withContext(dispatchers.io) { sessionToAskRouteFor(hcClient) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             logger("Exercise routes: recent sessions could not be read (${e.javaClass.simpleName}: ${e.message})")
-            return WorkoutRouteAccess.UNAVAILABLE
+            return@withLock WorkoutRouteAccess.UNAVAILABLE
         }
         if (recordId == null) {
             logger("Exercise routes: no recent session with a route to ask for")
-            return WorkoutRouteAccess.NO_RECENT_ROUTE
+            return@withLock WorkoutRouteAccess.NO_RECENT_ROUTE
         }
         val deferred = CompletableDeferred<ExerciseRoute?>()
-        pendingRouteResult = deferred
         try {
-            withContext(Dispatchers.Main.immediate) { launcher.launch(recordId) }
+            val launched = withContext(Dispatchers.Main.immediate) {
+                // Read here, on the thread that registers and unregisters it, and only for a screen the user is on.
+                val launcher = routeLauncher
+                val resumed = (activityRef?.get() as? ComponentActivity)
+                    ?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.RESUMED) == true
+                if (launcher == null || !resumed) return@withContext false
+                pendingRouteResult = deferred
+                launcher.launch(recordId)
+                true
+            }
+            if (!launched) {
+                logger("Exercise routes: no screen to show the dialog on")
+                return@withLock WorkoutRouteAccess.UNAVAILABLE
+            }
             deferred.await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger("Exercise routes: dialog could not be opened (${e.javaClass.simpleName}: ${e.message})")
+            return@withLock WorkoutRouteAccess.UNAVAILABLE
         } finally {
             if (pendingRouteResult === deferred) pendingRouteResult = null
         }
-        // The dialog also offers this one route alone, which leaves the app without access to the rest.
+        // The dialog also offers this one route alone, and closes by itself for a session it
+        // refuses or after an earlier "Don't allow"; none of those gives access to all routes.
         val granted = hasExerciseRouteAccess()
         logger("Exercise routes: dialog closed, access ${if (granted) "granted" else "not granted"}")
-        return if (granted) WorkoutRouteAccess.GRANTED else WorkoutRouteAccess.DENIED
+        if (granted) WorkoutRouteAccess.GRANTED else WorkoutRouteAccess.DENIED
+    }
+
+    /** The newest session of the dialog's window whose route Health Connect withheld; this app's own come with theirs. */
+    private suspend fun sessionToAskRouteFor(hcClient: HealthConnectClient): String? {
+        val window = TimeRangeFilter.after(Instant.now().minus(ROUTE_DIALOG_WINDOW))
+        var pageToken: String? = null
+        repeat(ROUTE_DIALOG_CANDIDATE_PAGES) {
+            val response = hcClient.readRecords(
+                ReadRecordsRequest(
+                    recordType = ExerciseSessionRecord::class,
+                    timeRangeFilter = window,
+                    ascendingOrder = false,
+                    pageSize = ROUTE_DIALOG_CANDIDATES,
+                    pageToken = pageToken,
+                )
+            )
+            response.records.firstOrNull {
+                it.exerciseRouteResult is ExerciseRouteResult.ConsentRequired &&
+                    it.metadata.dataOrigin.packageName != context.packageName
+            }?.let { return it.metadata.id }
+            pageToken = response.pageToken ?: return null
+        }
+        return null
     }
 
     /**
-     * Opens this app's permissions in Health Connect, where the user can allow exercise routes
-     * under "Additional access"; falls back to Health Connect's main screen.
+     * Opens Health Connect, where the user can allow exercise routes: App permissions, this
+     * app, "Additional access". The screen of one app's permissions is closed to other apps
+     * (starting it throws SecurityException), so this lands on Health Connect's home.
      */
-    fun openAppPermissions(): Boolean {
+    fun openSettings(): Boolean {
         val activity = activityRef?.get()
-        val intents = buildList {
-            if (Build.VERSION.SDK_INT >= HealthConnectPermissionPolicy.HEALTH_CONNECT_MODULE_SDK) {
-                add(Intent(ACTION_MANAGE_HEALTH_PERMISSIONS).putExtra(Intent.EXTRA_PACKAGE_NAME, context.packageName))
-            }
-            add(Intent(HealthConnectClient.ACTION_HEALTH_CONNECT_SETTINGS))
+        val intent = Intent(HealthConnectClient.ACTION_HEALTH_CONNECT_SETTINGS)
+        return try {
+            if (activity != null) activity.startActivity(intent)
+            else context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            true
+        } catch (e: Exception) {
+            logger("Health Connect could not be opened (${e.javaClass.simpleName}: ${e.message})")
+            false
         }
-        for (intent in intents) {
-            try {
-                if (activity != null) activity.startActivity(intent)
-                else context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                return true
-            } catch (e: Exception) {
-                logger("Health Connect screen ${intent.action} could not be opened (${e.javaClass.simpleName})")
-            }
-        }
-        return false
     }
 
     /**
@@ -1573,7 +1596,9 @@ class HealthConnectManager(
         }.eachCount()
         logger("  workout: routes ${routeAnswers.entries.joinToString { "${it.key}=${it.value}" }}")
         val workouts = plausibleRecords.map { r ->
-            val end = r.endTime.toEpochMilli(); if (maxTs == null || end > maxTs!!) maxTs = end
+            // Health Connect orders and filters sessions by their start, so both cursors follow it:
+            // one taken from an end time re-reads or skips sessions that overlap the page's edge.
+            val start = r.startTime.toEpochMilli(); if (maxTs == null || start > maxTs!!) maxTs = start
             val source = buildSource(r.metadata)
             val zo = zoneStr(r.startZoneOffset)
             val duration = java.time.Duration.between(r.startTime, r.endTime).seconds.toDouble()
@@ -1650,8 +1675,9 @@ class HealthConnectManager(
             )
         }
 
+        // `before` is exclusive: one past the oldest start keeps sessions sharing it in reach.
         val minTs = if (!ascending && plausibleRecords.isNotEmpty()) {
-            plausibleRecords.last().endTime.toEpochMilli()
+            plausibleRecords.last().startTime.toEpochMilli() + 1
         } else null
 
         return ProviderReadResult(UnifiedHealthData(workouts = workouts), maxTs, minTs)
@@ -2033,11 +2059,10 @@ class HealthConnectManager(
     private companion object {
         /** Not a constant of the client library: the permission is never requested, only granted by the user. */
         const val READ_EXERCISE_ROUTES = "android.permission.health.READ_EXERCISE_ROUTES"
-        /** The platform's screen for one app's health permissions; not exposed by the client library. */
-        const val ACTION_MANAGE_HEALTH_PERMISSIONS = "android.health.connect.action.MANAGE_HEALTH_PERMISSIONS"
         /** Health Connect opens its route dialog only for sessions this recent. */
         val ROUTE_DIALOG_WINDOW: java.time.Duration = java.time.Duration.ofDays(30)
         const val ROUTE_DIALOG_CANDIDATES = 200
+        const val ROUTE_DIALOG_CANDIDATE_PAGES = 5
         /** Matches the periodic sync interval so the next run can retry aggregates. */
         private const val WORKOUT_METRICS_COOLDOWN_MS = 15L * 60L * 1000L
 

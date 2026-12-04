@@ -9,7 +9,7 @@ internal object WorkoutRoutes {
     /** A route is thinned evenly to this many points; the server keeps no more. */
     const val MAX_POINTS = 1000
 
-    /** Sessions read per page while Health Connect returns routes with them. */
+    /** Sessions read per page: any of them may come with its route. */
     const val WORKOUTS_PER_PAGE = 20
 
     /** At most [limit] points spread evenly over the route, its first and last among them. */

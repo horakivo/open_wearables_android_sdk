@@ -7,7 +7,10 @@ package com.openwearables.health.sdk
 enum class WorkoutRouteAccess(val id: String) {
     /** The app may read every workout's route while it is on screen. */
     GRANTED("granted"),
-    /** Health Connect's dialog was shown and closed without access to all routes. */
+    /**
+     * Access to all routes was not granted: the user declined or allowed one route only, or
+     * Health Connect closed its dialog by itself (after an earlier "Don't allow").
+     */
     DENIED("denied"),
     /**
      * No workout of the last 30 days has a route to ask for, and Health Connect only shows its

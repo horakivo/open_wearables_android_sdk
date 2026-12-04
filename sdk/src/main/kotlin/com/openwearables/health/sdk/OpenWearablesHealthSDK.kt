@@ -647,11 +647,12 @@ class OpenWearablesHealthSDK private constructor(
     }
 
     /**
-     * Opens this app's permissions in Health Connect, where "Additional access" holds the
-     * exercise routes setting. False when no Health Connect screen could be opened.
+     * Opens Health Connect. The exercise routes setting is under App permissions, this app,
+     * "Additional access"; Health Connect does not let an app open that screen directly.
+     * False when Health Connect could not be opened.
      */
     fun openHealthConnectSettings(): Boolean =
-        (getOrCreateProvider() as? HealthConnectManager)?.openAppPermissions() ?: false
+        (getOrCreateProvider() as? HealthConnectManager)?.openSettings() ?: false
 
     private val idleSyncPending = java.util.concurrent.atomic.AtomicBoolean(false)
 
