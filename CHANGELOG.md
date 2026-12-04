@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.19.0
+
+* **Workout routes from Health Connect**: a synced workout carries its GPS route in `workouts[].route` once the user allows exercise routes for the app. The SDK manifest declares `android.permission.health.READ_EXERCISE_ROUTES`, which makes the setting appear in Health Connect (App permissions, the app, "Additional access", "Access exercise routes"). Health Connect ignores a request for this permission in its permission screen; the user grants it there, or with "Allow all routes" in the dialog Health Connect shows for one workout's route. A route is thinned evenly to 1,000 points. With the history permission, older workouts return their routes too. **Play Console:** the app's Health Connect declaration may need the new permission.
+* **`hasWorkoutRouteAccess()`**: whether that access is granted.
+* **`requestWorkoutRouteAccess()`**: opens Health Connect's route dialog for the newest workout of the last 30 days whose route another app wrote, and returns `granted`, `denied`, `noRecentRoute` or `unavailable`. Health Connect refuses the dialog for older workouts, and closes it by itself after an earlier "Don't allow"; both come back as `denied` or `noRecentRoute`, and the settings path still works. Not yet exercised on a device with a recent routed workout.
+* **`openHealthConnectSettings()`**: opens Health Connect's home. Its screen for one app's permissions is closed to other apps.
+* **Routes are read only while the app is on screen**, whatever is granted: Health Connect withholds other apps' routes from a background read. Workouts synced before access was granted, or by the background worker, are sent with `route: null` and are not revisited. To add their routes, call `resyncTypes(listOf("workout"))` with the app open and keep it open until `getSyncStatus()["resyncingTypes"]` no longer lists the type.
+* **Workouts are read 20 per page**, and a route point counts as an item when a round is split into upload batches. A single upload batch holding hundreds of routes exhausted the heap.
+* **Workout paging follows the start time.** Health Connect orders and filters exercise sessions by start time, while the cursor was taken from an end time, so a page boundary could re-read or skip sessions overlapping it. Each page now re-reads the last session of the previous one (the server upserts by id), and the stored workout anchor is the newest start time instead of the newest end time.
+* **Known limit:** an incremental read of changed workouts is not paged by the Health Connect client, so a large backlog of changed workouts with routes is still held in memory at once.
+
 ## 0.18.0
 
 Fork release rebased onto upstream `main` (upstream 0.13.3 plus its unreleased changes). The fork's own changes are unchanged.

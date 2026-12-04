@@ -56,7 +56,7 @@ object SyncDefaults {
     const val WORK_NAME_EXPEDITED = "health_sync_expedited"
     // How long getSyncStatus waits for WorkManager before reporting the job's state as "unknown".
     const val WORK_INFO_TIMEOUT_MS = 250L
-    const val SDK_VERSION = "0.18.0"
+    const val SDK_VERSION = "0.19.0"
 }
 
 object StorageKeys {
