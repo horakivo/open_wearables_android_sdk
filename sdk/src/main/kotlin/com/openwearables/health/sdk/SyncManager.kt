@@ -654,14 +654,17 @@ class SyncManager(
         // evenly; foreground pages target READ_TARGET_EXPANDED_ITEMS expanded items per type,
         // capped at the Health Connect page limit. Computed eagerly so a prefetch never reads
         // observedExpansion while the loop updates it.
+        val pageCaps = types.mapNotNull { type -> healthProvider.maxPageSize(type)?.let { type to it } }.toMap()
+
         fun pageLimits(types: List<String>, smallPages: Boolean): Map<String, Int> {
             if (smallPages) {
                 val perType = maxOf(1, SyncDefaults.BACKGROUND_CHUNK_SIZE / types.size)
-                return types.associateWith { perType }
+                return types.associateWith { type -> minOf(perType, pageCaps[type] ?: perType) }
             }
             return types.associateWith { type ->
                 val expansion = observedExpansion[type] ?: seedExpansion(type)
-                (SyncDefaults.READ_TARGET_EXPANDED_ITEMS / expansion).toInt().coerceIn(1, MAX_PAGE_SIZE)
+                (SyncDefaults.READ_TARGET_EXPANDED_ITEMS / expansion).toInt()
+                    .coerceIn(1, pageCaps[type] ?: MAX_PAGE_SIZE)
             }
         }
 
@@ -1324,7 +1327,8 @@ class SyncManager(
     // several bounded POSTs. Items keep their order; each batch fills records, then
     // workouts, then sleep up to the budget.
     private fun chunkUnifiedData(data: UnifiedHealthData, maxItems: Int): List<UnifiedHealthData> {
-        if (data.totalCount <= maxItems) return listOf(data)
+        val routePoints = data.workouts.sumOf { it.route?.size ?: 0 }
+        if (data.totalCount + routePoints <= maxItems) return listOf(data)
 
         val batches = mutableListOf<UnifiedHealthData>()
         var records = data.records
@@ -1334,7 +1338,9 @@ class SyncManager(
         while (records.isNotEmpty() || workouts.isNotEmpty() || sleep.isNotEmpty() || deleted.isNotEmpty()) {
             var budget = maxItems
             val rTake = minOf(budget, records.size); budget -= rTake
-            val wTake = minOf(budget, workouts.size); budget -= wTake
+            // A route point counts as an item, so workouts with routes spread over more batches.
+            val (wTake, wCost) = WorkoutRoutes.take(workouts, budget, mustTake = rTake == 0)
+            budget = maxOf(0, budget - wCost)
             val sTake = minOf(budget, sleep.size); budget -= sTake
             val dTake = minOf(budget, deleted.size)
             batches.add(UnifiedHealthData(records.take(rTake), workouts.take(wTake), sleep.take(sTake), deleted.take(dTake)))

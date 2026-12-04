@@ -195,6 +195,21 @@ class HealthConnectManager(
 
     override fun storageKey(typeId: String): String? = mapToRecordClass(typeId)?.qualifiedName
 
+    /** Sessions come with their routes once the user allowed all routes, and a route is thousands of points. */
+    override suspend fun maxPageSize(typeId: String): Int? = withContext(dispatchers.io) {
+        if (typeId != "workout") return@withContext null
+        val hcClient = client ?: return@withContext null
+        try {
+            if (READ_EXERCISE_ROUTES in hcClient.permissionController.getGrantedPermissions()) {
+                WorkoutRoutes.WORKOUTS_PER_PAGE
+            } else null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
+        }
+    }
+
     override suspend fun hasReadPermission(typeId: String): Boolean = withContext(dispatchers.io) {
         val recordClass = mapToRecordClass(typeId) ?: return@withContext false
         if (client == null) withContext(dispatchers.main) { connect() }
@@ -1561,7 +1576,7 @@ class HealthConnectManager(
             val route: List<Map<String, Any?>>? = try {
                 val routeResult = r.exerciseRouteResult
                 if (routeResult is ExerciseRouteResult.Data) {
-                    routeResult.exerciseRoute.route.map { loc ->
+                    WorkoutRoutes.thinned(routeResult.exerciseRoute.route).map { loc ->
                         mapOf<String, Any?>(
                             "timestamp" to instantToIso(loc.time),
                             "latitude" to loc.latitude,
@@ -1974,6 +1989,8 @@ class HealthConnectManager(
     }
 
     private companion object {
+        /** Not a constant of the client library: the permission is never requested, only granted by the user. */
+        const val READ_EXERCISE_ROUTES = "android.permission.health.READ_EXERCISE_ROUTES"
         /** Matches the periodic sync interval so the next run can retry aggregates. */
         private const val WORKOUT_METRICS_COOLDOWN_MS = 15L * 60L * 1000L
 

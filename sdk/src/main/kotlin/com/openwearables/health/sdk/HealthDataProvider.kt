@@ -110,6 +110,9 @@ interface HealthDataProvider {
      */
     suspend fun hasReadPermission(typeId: String): Boolean = true
 
+    /** The most parent records of this type to read in one page, when fewer than the sync would pick. */
+    suspend fun maxPageSize(typeId: String): Int? = null
+
     /** Mint a change token at "now" so later [readChanges] sees only subsequent writes. */
     suspend fun mintChangeToken(typeId: String): String? = null
 
