@@ -625,17 +625,33 @@ class OpenWearablesHealthSDK private constructor(
     }
 
     /**
-     * Asks Health Connect for the route of the workout with this record id, showing its consent
-     * dialog when another app wrote the route. Call it from a user action while the app is on
-     * screen. Returns one of `granted`, `denied`, `noRoute`, `unavailable`.
+     * Whether the user allowed this app to read every workout's route. Health Connect returns
+     * routes only with that access, and only while the app is on screen.
      */
-    suspend fun requestWorkoutRoute(workoutId: String): String {
-        val provider = getOrCreateProvider()
-        if (provider !is HealthConnectManager) return ExerciseRouteStatus.UNAVAILABLE.id
-        val outcome = provider.requestExerciseRoute(workoutId)
-        logMessage("Workout route for $workoutId: ${outcome.status.id}")
-        return outcome.status.id
+    suspend fun hasWorkoutRouteAccess(): Boolean =
+        (getOrCreateProvider() as? HealthConnectManager)?.hasExerciseRouteAccess() ?: false
+
+    /**
+     * Asks the user for access to workout routes through Health Connect's route dialog. Call it
+     * from a user action while the app is on screen. Returns one of `granted`, `denied`,
+     * `noRecentRoute`, `unavailable` (see [WorkoutRouteAccess]); for anything but `granted` the
+     * user can still allow routes in Health Connect's settings ([openHealthConnectSettings]).
+     * Workouts already synced get their routes from `resyncTypes(listOf("workout"))`.
+     */
+    suspend fun requestWorkoutRouteAccess(): String {
+        val provider = getOrCreateProvider() as? HealthConnectManager
+            ?: return WorkoutRouteAccess.UNAVAILABLE.id
+        val access = provider.requestExerciseRouteAccess()
+        logMessage("Workout route access: ${access.id}")
+        return access.id
     }
+
+    /**
+     * Opens this app's permissions in Health Connect, where "Additional access" holds the
+     * exercise routes setting. False when no Health Connect screen could be opened.
+     */
+    fun openHealthConnectSettings(): Boolean =
+        (getOrCreateProvider() as? HealthConnectManager)?.openAppPermissions() ?: false
 
     private val idleSyncPending = java.util.concurrent.atomic.AtomicBoolean(false)
 
