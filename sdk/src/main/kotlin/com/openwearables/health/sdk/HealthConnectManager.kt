@@ -59,6 +59,10 @@ class HealthConnectManager(
     private var pendingRouteResult: CompletableDeferred<ExerciseRoute?>? = null
     /** One route dialog at a time: its result is delivered to whichever request is pending. */
     private val routeRequest = Mutex()
+    /** The pending route dialog lost its screen before answering. */
+    @Volatile
+    private var routeDialogAbandoned = false
+    private var launcherOwner: WeakReference<Activity>? = null
     private var launcherRegistered = false
     private var activityRef: WeakReference<Activity>? = activity?.let { WeakReference(it) }
 
@@ -88,6 +92,9 @@ class HealthConnectManager(
      * crashes or state loss if the process is killed while a permission dialog is open.
      */
     override fun setActivity(activity: Activity?) {
+        // The launchers belong to the activity they were registered on; one that is gone or
+        // replaced can no longer deliver a result, so whatever waits on it is settled.
+        if (launcherRegistered && launcherOwner?.get() !== activity) unregisterPermissionLauncher()
         this.activityRef = activity?.let { WeakReference(it) }
         registerPermissionLauncher()
     }
@@ -118,6 +125,7 @@ class HealthConnectManager(
                 ExerciseRouteRequestContract(),
             ) { route -> pendingRouteResult?.complete(route) }
             launcherRegistered = true
+            launcherOwner = WeakReference(act)
             logger("Health Connect permission launcher registered")
         } catch (e: Exception) {
             logger("Failed to register HC permission launcher: ${e.message}")
@@ -147,8 +155,12 @@ class HealthConnectManager(
         appPermissionLauncher?.unregister()
         routeLauncher?.unregister()
         routeLauncher = null
+        launcherOwner = null
         // The screen that would deliver the dialog's result is gone.
-        pendingRouteResult?.complete(null)
+        pendingRouteResult?.let {
+            routeDialogAbandoned = true
+            it.complete(null)
+        }
         permissionLauncher = null
         appPermissionLauncher = null
         appPermissionContract = null
@@ -468,6 +480,7 @@ class HealthConnectManager(
                 val resumed = (activityRef?.get() as? ComponentActivity)
                     ?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.RESUMED) == true
                 if (launcher == null || !resumed) return@withContext false
+                routeDialogAbandoned = false
                 pendingRouteResult = deferred
                 launcher.launch(recordId)
                 true
@@ -477,6 +490,10 @@ class HealthConnectManager(
                 return@withLock WorkoutRouteAccess.UNAVAILABLE
             }
             deferred.await()
+            if (routeDialogAbandoned) {
+                logger("Exercise routes: the screen was closed while the dialog was open")
+                return@withLock WorkoutRouteAccess.UNAVAILABLE
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -675,6 +692,7 @@ class HealthConnectManager(
                 var hasMore: Boolean
                 do {
                     val response = hcClient.getChanges(current)
+                    if (response.changesTokenExpired) return@withContext ChangeReadResult.expired()
                     for (change in response.changes) {
                         when (change) {
                             is UpsertionChange -> upserts.add(change.record)
@@ -1551,7 +1569,7 @@ class HealthConnectManager(
         ascending: Boolean = true,
         olderThanTimestamp: Long? = null
     ): ProviderReadResult {
-        val timeFilter = when {
+        var timeFilter = when {
             !ascending && olderThanTimestamp != null ->
                 TimeRangeFilter.before(Instant.ofEpochMilli(olderThanTimestamp))
             sinceTimestamp != null ->
@@ -1560,23 +1578,46 @@ class HealthConnectManager(
                 TimeRangeFilter.before(Instant.now())
         }
 
-        val readStart = System.nanoTime()
-        val response = client.readRecords(
-            ReadRecordsRequest(
-                recordType = ExerciseSessionRecord::class,
-                timeRangeFilter = timeFilter,
-                ascendingOrder = ascending,
-                pageSize = limit
+        // A page whose sessions are all rejected carries nothing to upload, yet older or newer
+        // sessions may follow it; the sync would take its empty result for the end. So such pages
+        // are stepped over here, a bounded number of times.
+        repeat(WORKOUT_PAGES_WITHOUT_USABLE_SESSION) {
+            val readStart = System.nanoTime()
+            val response = client.readRecords(
+                ReadRecordsRequest(
+                    recordType = ExerciseSessionRecord::class,
+                    timeRangeFilter = timeFilter,
+                    ascendingOrder = ascending,
+                    pageSize = limit
+                )
             )
-        )
-        val readMs = (System.nanoTime() - readStart) / 1_000_000
-        logger("  workout: pageSize=$limit, got ${response.records.size} session(s); readRecords IPC ${readMs}ms")
-        if (response.records.isEmpty()) return ProviderReadResult(UnifiedHealthData(), null, null)
+            val readMs = (System.nanoTime() - readStart) / 1_000_000
+            logger("  workout: pageSize=$limit, got ${response.records.size} session(s); readRecords IPC ${readMs}ms")
+            if (response.records.isEmpty()) return ProviderReadResult(UnifiedHealthData(), null, null)
 
-        val (plausibleRecords, rejectedCount) = filterRecordsWithImplausibleTimestamps("workout", response.records)
-        if (plausibleRecords.isEmpty()) return ProviderReadResult(UnifiedHealthData(), null, null)
+            // Health Connect orders and filters sessions by their start, so the page's edges are
+            // taken from the starts of everything it returned, usable or not. Both cursors sit
+            // one millisecond back onto the edge: sessions sharing that start are read again
+            // (the server upserts by id) instead of being skipped.
+            val newestStart = response.records.maxOf { it.startTime.toEpochMilli() }
+            val oldestStart = response.records.minOf { it.startTime.toEpochMilli() }
 
-        return convertWorkoutRecords(client, plausibleRecords, ascending).copy(recordCount = response.records.size)
+            val (plausibleRecords, _) = filterRecordsWithImplausibleTimestamps("workout", response.records)
+            if (plausibleRecords.isNotEmpty()) {
+                return convertWorkoutRecords(client, plausibleRecords, ascending).copy(
+                    recordCount = response.records.size,
+                    maxTimestamp = newestStart - 1,
+                    minTimestamp = if (ascending) null else oldestStart + 1,
+                )
+            }
+            if (response.records.size < limit) return ProviderReadResult(UnifiedHealthData(), null, null)
+            timeFilter = if (ascending) {
+                TimeRangeFilter.after(Instant.ofEpochMilli(newestStart))
+            } else {
+                TimeRangeFilter.before(Instant.ofEpochMilli(oldestStart + 1))
+            }
+        }
+        return ProviderReadResult(UnifiedHealthData(), null, null)
     }
 
     private suspend fun convertWorkoutRecords(
@@ -1596,8 +1637,8 @@ class HealthConnectManager(
         }.eachCount()
         logger("  workout: routes ${routeAnswers.entries.joinToString { "${it.key}=${it.value}" }}")
         val workouts = plausibleRecords.map { r ->
-            // Health Connect orders and filters sessions by their start, so both cursors follow it:
-            // one taken from an end time re-reads or skips sessions that overlap the page's edge.
+            // By start time, as Health Connect orders and filters sessions; [readWorkouts] replaces
+            // both cursors with the edges of the raw page.
             val start = r.startTime.toEpochMilli(); if (maxTs == null || start > maxTs!!) maxTs = start
             val source = buildSource(r.metadata)
             val zo = zoneStr(r.startZoneOffset)
@@ -2063,6 +2104,7 @@ class HealthConnectManager(
         val ROUTE_DIALOG_WINDOW: java.time.Duration = java.time.Duration.ofDays(30)
         const val ROUTE_DIALOG_CANDIDATES = 200
         const val ROUTE_DIALOG_CANDIDATE_PAGES = 5
+        const val WORKOUT_PAGES_WITHOUT_USABLE_SESSION = 50
         /** Matches the periodic sync interval so the next run can retry aggregates. */
         private const val WORKOUT_METRICS_COOLDOWN_MS = 15L * 60L * 1000L
 

@@ -636,7 +636,13 @@ class OpenWearablesHealthSDK private constructor(
      * from a user action while the app is on screen. Returns one of `granted`, `denied`,
      * `noRecentRoute`, `unavailable` (see [WorkoutRouteAccess]); for anything but `granted` the
      * user can still allow routes in Health Connect's settings ([openHealthConnectSettings]).
-     * Workouts already synced get their routes from `resyncTypes(listOf("workout"))`.
+     *
+     * Health Connect hands over routes written by other apps only while this app is on screen.
+     * Workouts synced before access was granted, or while the app was in the background, were
+     * sent without theirs and are not revisited: once [hasWorkoutRouteAccess] is true, call
+     * `resyncTypes(listOf("workout"))` and keep the app on screen while it runs. That call only
+     * schedules the read (and skips a paused or untracked workout type), so a type leaving
+     * `resyncingTypes` means the read is no longer pending, not that every route arrived.
      */
     suspend fun requestWorkoutRouteAccess(): String {
         val provider = getOrCreateProvider() as? HealthConnectManager
