@@ -11,6 +11,7 @@ import androidx.activity.result.contract.ActivityResultContract
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.HealthConnectFeatures
 import androidx.health.connect.client.PermissionController
+import androidx.health.connect.client.contracts.ExerciseRouteRequestContract
 import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.*
 import androidx.health.connect.client.records.metadata.Metadata
@@ -49,6 +50,9 @@ class HealthConnectManager(
     /** Set when this authorize call is the one that first obtains history read. */
     private var historyReadJustGranted = false
     private var pendingPermissionResult: CompletableDeferred<Set<String>>? = null
+    /** Health Connect's dialog that asks the user to share one exercise route. */
+    private var routeLauncher: ActivityResultLauncher<String>? = null
+    private var pendingRouteResult: CompletableDeferred<ExerciseRoute?>? = null
     private var launcherRegistered = false
     private var activityRef: WeakReference<Activity>? = activity?.let { WeakReference(it) }
 
@@ -103,6 +107,10 @@ class HealthConnectManager(
                     onResult
                 )
             }
+            routeLauncher = act.activityResultRegistry.register(
+                "health_connect_exercise_route",
+                ExerciseRouteRequestContract(),
+            ) { route -> pendingRouteResult?.complete(route) }
             launcherRegistered = true
             logger("Health Connect permission launcher registered")
         } catch (e: Exception) {
@@ -131,6 +139,8 @@ class HealthConnectManager(
     fun unregisterPermissionLauncher() {
         permissionLauncher?.unregister()
         appPermissionLauncher?.unregister()
+        routeLauncher?.unregister()
+        routeLauncher = null
         permissionLauncher = null
         appPermissionLauncher = null
         appPermissionContract = null
@@ -396,6 +406,57 @@ class HealthConnectManager(
         } finally {
             if (pendingPermissionResult === deferred) pendingPermissionResult = null
         }
+    }
+
+    /**
+     * Asks Health Connect for the route of one exercise session, showing its consent dialog
+     * when the route was written by another app. Must run while the app is on screen: Health
+     * Connect never returns another app's route to a background read.
+     */
+    internal suspend fun requestExerciseRoute(recordId: String): ExerciseRouteOutcome {
+        if (client == null && !connect()) return ExerciseRouteOutcome(ExerciseRouteStatus.UNAVAILABLE)
+        val hcClient = client ?: return ExerciseRouteOutcome(ExerciseRouteStatus.UNAVAILABLE)
+        val session = try {
+            hcClient.readRecord(ExerciseSessionRecord::class, recordId).record
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger("Exercise route: session $recordId could not be read (${e.javaClass.simpleName}: ${e.message})")
+            return ExerciseRouteOutcome(ExerciseRouteStatus.UNAVAILABLE)
+        }
+        logger("Exercise route: session $recordId answers ${routeAnswer(session)}")
+        return when (val result = session.exerciseRouteResult) {
+            is ExerciseRouteResult.Data -> ExerciseRouteOutcome(ExerciseRouteStatus.GRANTED, session, result.exerciseRoute)
+            is ExerciseRouteResult.ConsentRequired -> {
+                val launcher = routeLauncher
+                    ?: return ExerciseRouteOutcome(ExerciseRouteStatus.UNAVAILABLE).also {
+                        logger("Exercise route: no launcher registered, cannot ask for consent")
+                    }
+                val deferred = CompletableDeferred<ExerciseRoute?>()
+                pendingRouteResult = deferred
+                val route = try {
+                    withContext(Dispatchers.Main.immediate) { launcher.launch(recordId) }
+                    deferred.await()
+                } finally {
+                    if (pendingRouteResult === deferred) pendingRouteResult = null
+                }
+                logger("Exercise route: consent dialog returned ${route?.route?.size ?: "no route"}")
+                if (route == null) ExerciseRouteOutcome(ExerciseRouteStatus.DENIED)
+                else ExerciseRouteOutcome(ExerciseRouteStatus.GRANTED, session, route)
+            }
+            else -> ExerciseRouteOutcome(ExerciseRouteStatus.NO_ROUTE)
+        }
+    }
+
+    private fun routeAnswer(session: ExerciseSessionRecord): String = try {
+        when (val result = session.exerciseRouteResult) {
+            is ExerciseRouteResult.Data -> "returned (${result.exerciseRoute.route.size} points)"
+            is ExerciseRouteResult.ConsentRequired -> "needs consent"
+            is ExerciseRouteResult.NoData -> "none"
+            else -> result.javaClass.simpleName
+        }
+    } catch (e: Exception) {
+        "unreadable (${e.javaClass.simpleName})"
     }
 
     /**
@@ -1494,6 +1555,8 @@ class HealthConnectManager(
                     "distanceM" to lap.length?.inMeters
                 )
             }
+
+            logger("  workout ${r.metadata.id} ${instantToIso(r.startTime)} (${r.metadata.dataOrigin.packageName}): route ${routeAnswer(r)}")
 
             val route: List<Map<String, Any?>>? = try {
                 val routeResult = r.exerciseRouteResult

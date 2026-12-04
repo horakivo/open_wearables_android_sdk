@@ -624,6 +624,19 @@ class OpenWearablesHealthSDK private constructor(
         }
     }
 
+    /**
+     * Asks Health Connect for the route of the workout with this record id, showing its consent
+     * dialog when another app wrote the route. Call it from a user action while the app is on
+     * screen. Returns one of `granted`, `denied`, `noRoute`, `unavailable`.
+     */
+    suspend fun requestWorkoutRoute(workoutId: String): String {
+        val provider = getOrCreateProvider()
+        if (provider !is HealthConnectManager) return ExerciseRouteStatus.UNAVAILABLE.id
+        val outcome = provider.requestExerciseRoute(workoutId)
+        logMessage("Workout route for $workoutId: ${outcome.status.id}")
+        return outcome.status.id
+    }
+
     private val idleSyncPending = java.util.concurrent.atomic.AtomicBoolean(false)
 
     /**
